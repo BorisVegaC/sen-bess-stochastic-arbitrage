@@ -1,0 +1,23 @@
+[project]
+name = "sen-bess-stochastic-arbitrage"
+version = "0.1.0"
+description = "Motor cuantitativo de arbitraje BESS con CMg horarios del SEN (Chile)."
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "pyomo",
+    "highspy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "mypy"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+mypy_path = "src"

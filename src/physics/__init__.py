@@ -1,0 +1,1 @@
+"""Modelo físico del BESS."""
