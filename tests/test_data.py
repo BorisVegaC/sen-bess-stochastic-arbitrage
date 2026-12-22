@@ -1,0 +1,613 @@
+"""Pruebas del módulo ``src/data``: esquema, vista causal, cargadores y diagnóstico."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from data.cen_loader import (
+    _parse_number,
+    clean_and_reindex_utc,
+    find_gaps,
+    load_cen_tsv,
+    load_generic_tabular,
+    load_processed_parquet,
+    save_processed_parquet,
+)
+from data.diagnostics import (
+    autocorrelation,
+    compute_market_diagnostics,
+    format_diagnostics_report,
+    intraday_spreads,
+)
+from data.schema import (
+    HOUR,
+    TZ_LOCAL,
+    CausalPriceView,
+    SchemaValidationError,
+    assemble_canonical_df,
+    validate_canonical_df,
+)
+
+HEADER = "Fecha\tHora\tBarra\tCMg [USD/MWh]\tEstado"
+NODE = "Quillota220"
+OTHER_NODE = "Polpaico220"
+
+
+# ---------------------------------------------------------------------------
+# Utilidades de prueba
+# ---------------------------------------------------------------------------
+def _fmt(value: float, decimal: str = ",") -> str:
+    return f"{value:.1f}".replace(".", decimal)
+
+
+def _tsv_rows(
+    node: str,
+    days: Sequence[Tuple[str, Sequence[int]]],
+    base: float = 100.0,
+    decimal: str = ",",
+    status: str = "R",
+) -> Tuple[List[str], np.ndarray]:
+    """Genera filas TSV y los valores esperados (``base + 0.5*i`` en orden de archivo)."""
+    lines: List[str] = []
+    i = 0
+    for date, horas in days:
+        for h in horas:
+            lines.append(f"{date}\t{h}\t{node}\t{_fmt(base + 0.5 * i, decimal)}\t{status}")
+            i += 1
+    return lines, base + 0.5 * np.arange(i)
+
+
+def _write(path: Path, lines: Sequence[str], header: str = HEADER) -> Path:
+    path.write_text("\n".join([header, *lines]) + "\n", encoding="utf-8")
+    return path
+
+
+def _fall_file(tmp_path: Path) -> Tuple[Path, np.ndarray]:
+    """3 días: 24 h (3-abr), 25 h (4-abr, fin de DST) y 24 h (5-abr); más otra barra."""
+    days = [
+        ("2026-04-03", range(1, 25)),
+        ("2026-04-04", range(1, 26)),
+        ("2026-04-05", range(1, 25)),
+    ]
+    lines, expected = _tsv_rows(NODE, days)
+    noise, _ = _tsv_rows(OTHER_NODE, days, base=900.0)
+    mixed = [x for pair in zip(lines, noise) for x in pair] + lines[len(noise):]
+    return _write(tmp_path / "fall.tsv", mixed), expected
+
+
+def _spring_file(tmp_path: Path) -> Tuple[Path, np.ndarray]:
+    """3 días: 24 h (5-sep), 23 h (6-sep, inicio de DST) y 24 h (7-sep)."""
+    days = [
+        ("2026-09-05", range(1, 25)),
+        ("2026-09-06", range(1, 24)),
+        ("2026-09-07", range(1, 25)),
+    ]
+    lines, expected = _tsv_rows(NODE, days)
+    return _write(tmp_path / "spring.tsv", lines), expected
+
+
+def _make_df(n: int = 48, start: str = "2025-07-01 04:00", node: str = NODE) -> pd.DataFrame:
+    idx = pd.date_range(start, periods=n, freq="h", tz="UTC")
+    return assemble_canonical_df(idx, node, np.linspace(10.0, 100.0, n), "P", False)
+
+
+def _profile_df(
+    days: int,
+    start: str = "2025-07-01 04:00",
+    profile: Optional[np.ndarray] = None,
+) -> pd.DataFrame:
+    """Perfil diario por hora local (julio: UTC-4 sin DST, medianoche local = 04:00Z)."""
+    prof = _default_profile() if profile is None else profile
+    idx = pd.date_range(start, periods=24 * days, freq="h", tz="UTC")
+    return assemble_canonical_df(idx, NODE, np.tile(prof, days), "R", False)
+
+
+def _default_profile() -> np.ndarray:
+    p = np.full(24, 80.0)
+    p[10], p[16] = 40.0, 30.0
+    p[11:16] = 0.0  # 5 horas solares en cero
+    p[17] = 90.0
+    p[18:23] = 150.0
+    p[20] = 180.0
+    p[23] = 120.0
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Cargador TSV del CEN: cambios de hora
+# ---------------------------------------------------------------------------
+def test_tsv_fall_back_25_hour_day(tmp_path: Path) -> None:
+    path, expected = _fall_file(tmp_path)
+    df = load_cen_tsv(path, NODE)
+
+    # Horas UTC exactas: 24 + 25 + 24 = 73, sin duplicados, estrictamente crecientes.
+    ref = pd.date_range("2026-04-03 03:00", periods=73, freq="h", tz="UTC")
+    assert len(df) == 73
+    assert df.index.equals(ref.rename("timestamp_utc"))
+    assert df.index.is_unique and df.index.is_monotonic_increasing
+    assert bool(((df.index[1:] - df.index[:-1]) == HOUR).all())
+    assert (df.index[-1] - df.index[0]) / HOUR == 72
+
+    # Exactamente una hora repetida, la segunda pasada de las 23:00 del 4-abr.
+    flagged = df[df["is_dst_repeated_hour"]]
+    assert len(flagged) == 1
+    assert flagged.index[0] == pd.Timestamp("2026-04-05 03:00", tz="UTC")
+    wall = pd.Timestamp("2026-04-04 23:00")  # reloj de pared, ambos pases idénticos
+    assert flagged["timestamp_local"].iloc[0].tz_localize(None) == wall
+    assert flagged["timestamp_local"].iloc[0].utcoffset() == pd.Timedelta(hours=-4)
+    first_pass = df.loc[pd.Timestamp("2026-04-05 02:00", tz="UTC")]
+    assert first_pass["timestamp_local"].tz_localize(None) == wall
+    assert first_pass["timestamp_local"].utcoffset() == pd.Timedelta(hours=-3)
+    assert not first_pass["is_dst_repeated_hour"]
+
+    # hora=25 va a la segunda pasada: los valores siguen el orden del archivo.
+    np.testing.assert_allclose(df["cmg_usd_mwh"].to_numpy(), expected)
+    assert (df["cmg_status"] == "R").all() and (df["node"] == NODE).all()
+    validate_canonical_df(df)
+
+
+def test_tsv_spring_forward_23_hour_day(tmp_path: Path) -> None:
+    path, expected = _spring_file(tmp_path)
+    df = load_cen_tsv(path, NODE)
+
+    ref = pd.date_range("2026-09-05 04:00", periods=71, freq="h", tz="UTC")
+    assert len(df) == 71  # 24 + 23 + 24: sin perder ni duplicar registros
+    assert df.index.equals(ref.rename("timestamp_utc"))
+    assert bool(((df.index[1:] - df.index[:-1]) == HOUR).all())
+    assert not df["is_dst_repeated_hour"].any()
+    # El 6-sep arranca a las 01:00 local (la 00:00 no existe).
+    assert df["timestamp_local"].iloc[24] == pd.Timestamp("2026-09-06 01:00", tz=TZ_LOCAL)
+    assert df["timestamp_local"].iloc[24 + 22] == pd.Timestamp("2026-09-06 23:00", tz=TZ_LOCAL)
+    np.testing.assert_allclose(df["cmg_usd_mwh"].to_numpy(), expected)
+    validate_canonical_df(df)
+
+
+def test_tsv_repeated_hour_written_as_hora_24_twice(tmp_path: Path) -> None:
+    """Formato alternativo: hora 24 repetida; se resuelve por orden de aparición."""
+    seq_path, expected = _fall_file(tmp_path)
+    seq = load_cen_tsv(seq_path, NODE)
+    days = [
+        ("2026-04-03", list(range(1, 25))),
+        ("2026-04-04", list(range(1, 25)) + [24]),
+        ("2026-04-05", list(range(1, 25))),
+    ]
+    lines, _ = _tsv_rows(NODE, days)
+    alt = load_cen_tsv(_write(tmp_path / "alt.tsv", lines), NODE)
+    assert alt.index.equals(seq.index)
+    assert alt["is_dst_repeated_hour"].sum() == 1
+    np.testing.assert_allclose(alt["cmg_usd_mwh"].to_numpy(), expected)
+
+
+def test_tsv_ambiguous_and_nonexistent_hours_raise(tmp_path: Path) -> None:
+    only_one_pass = _tsv_rows(NODE, [("2026-04-04", range(1, 25))])[0]
+    with pytest.raises(ValueError, match="ambigua"):
+        load_cen_tsv(_write(tmp_path / "a.tsv", only_one_pass), NODE)
+    spring_24 = _tsv_rows(NODE, [("2026-09-06", range(1, 25))])[0]
+    with pytest.raises(ValueError, match="inexistente"):
+        load_cen_tsv(_write(tmp_path / "b.tsv", spring_24), NODE)
+
+
+def test_tsv_duplicates_raise_or_resolve(tmp_path: Path) -> None:
+    lines, _ = _tsv_rows(NODE, [("2026-06-10", range(1, 25))])
+    lines.append(lines[5])  # (fecha, hora) repetida en un día normal
+    path = _write(tmp_path / "dup.tsv", lines)
+    with pytest.raises(ValueError, match="duplicados"):
+        load_cen_tsv(path, NODE)
+    df = load_cen_tsv(path, NODE, on_duplicates="last")
+    assert len(df) == 24 and df.index.is_unique
+
+
+def test_tsv_decimal_formats_and_node_filter(tmp_path: Path) -> None:
+    lines, expected = _tsv_rows(NODE, [("10/06/2026", range(1, 25))], decimal=".")
+    df = load_cen_tsv(_write(tmp_path / "dot.tsv", lines), NODE)
+    np.testing.assert_allclose(df["cmg_usd_mwh"].to_numpy(), expected)
+    assert df.index[0] == pd.Timestamp("2026-06-10 04:00", tz="UTC")  # fecha dd/mm/aaaa, UTC-4
+    with pytest.raises(ValueError, match="no encontrado"):
+        load_cen_tsv(tmp_path / "dot.tsv", "NodoInexistente")
+
+
+@pytest.mark.parametrize(
+    "token, decimal, expected",
+    [
+        ("12,5", None, 12.5),
+        ("12.5", None, 12.5),
+        ("1.234,56", None, 1234.56),
+        ("1,234.56", None, 1234.56),
+        ("-3,25", ",", -3.25),
+        ("1.234", ".", 1.234),
+        ("1.234", ",", 1234.0),
+    ],
+)
+def test_parse_number(token: str, decimal: Optional[str], expected: float) -> None:
+    assert _parse_number(token, decimal) == pytest.approx(expected)
+
+
+def test_tsv_invalid_status_maps_to_unknown(tmp_path: Path) -> None:
+    lines, _ = _tsv_rows(NODE, [("2026-06-10", range(1, 25))])
+    lines[0] = lines[0].rsplit("\t", 1)[0] + "\tX"
+    lines[1] = lines[1].rsplit("\t", 1)[0] + "\tp"
+    df = load_cen_tsv(_write(tmp_path / "st.tsv", lines), NODE)
+    assert df["cmg_status"].iloc[0] == "UNKNOWN"
+    assert df["cmg_status"].iloc[1] == "P"
+
+
+# ---------------------------------------------------------------------------
+# Cargador genérico
+# ---------------------------------------------------------------------------
+def _local_naive_frame() -> Tuple[pd.DataFrame, pd.DatetimeIndex]:
+    utc = pd.date_range("2026-04-04 23:00", periods=8, freq="h", tz="UTC")  # cruza fin de DST
+    local = utc.tz_convert(TZ_LOCAL).tz_localize(None)
+    frame = pd.DataFrame({"fecha_hora": local, "cmg": np.arange(8) * 1.5 + 10.0})
+    return frame, utc
+
+
+def test_generic_csv_infers_repeated_hour(tmp_path: Path) -> None:
+    frame, utc = _local_naive_frame()
+    path = tmp_path / "hist.csv"
+    frame.to_csv(path, index=False)
+    df = load_generic_tabular(path, "fecha_hora", "cmg", NODE, cmg_status="R")
+    assert df.index.equals(utc.rename("timestamp_utc"))
+    assert df["is_dst_repeated_hour"].sum() == 1
+    assert (df["cmg_status"] == "R").all()
+    validate_canonical_df(df)
+
+
+def test_generic_excel(tmp_path: Path) -> None:
+    pytest.importorskip("openpyxl")
+    frame, utc = _local_naive_frame()
+    path = tmp_path / "hist.xlsx"
+    frame.to_excel(path, index=False, sheet_name="Datos")
+    df = load_generic_tabular(path, "fecha_hora", "cmg", NODE, sheet_name="Datos")
+    assert df.index.equals(utc.rename("timestamp_utc"))
+    np.testing.assert_allclose(df["cmg_usd_mwh"].to_numpy(), frame["cmg"].to_numpy())
+
+
+def test_generic_duplicates_and_bad_inputs(tmp_path: Path) -> None:
+    frame = pd.DataFrame(
+        {"t": ["2026-06-01 00:00", "2026-06-01 01:00", "2026-06-01 01:00"], "c": ["1,5", "2,5", "3,5"]}
+    )
+    path = tmp_path / "d.csv"
+    frame.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="duplicados"):
+        load_generic_tabular(path, "t", "c", NODE)
+    mean_df = load_generic_tabular(path, "t", "c", NODE, on_duplicates="mean")
+    assert mean_df["cmg_usd_mwh"].tolist() == [1.5, 3.0]
+    with pytest.raises(ValueError, match="no existe"):
+        load_generic_tabular(path, "t", "falta", NODE)
+    with pytest.raises(ValueError, match="Extensión"):
+        load_generic_tabular(tmp_path / "x.json", "t", "c", NODE)
+
+
+# ---------------------------------------------------------------------------
+# Limpieza y reindexado
+# ---------------------------------------------------------------------------
+def test_clean_ffill_imputes_short_gap_only() -> None:
+    df = _make_df(24)
+    holed = df.drop(df.index[[5, 6]])
+    clean, audit = clean_and_reindex_utc(holed, max_gap_impute_hours=3)
+    validate_canonical_df(clean)
+    assert len(clean) == 24
+    assert clean["is_imputed"].sum() == 2
+    assert clean["is_imputed"].iloc[[5, 6]].all()
+    assert (clean["cmg_usd_mwh"].iloc[[5, 6]] == df["cmg_usd_mwh"].iloc[4]).all()  # ffill causal
+    assert (clean["cmg_status"].iloc[[5, 6]] == "UNKNOWN").all()
+    assert audit["n_imputed_hours"] == 2 and audit["n_gaps"] == 1 and audit["gaps"][0]["imputed"]
+    # Las observaciones originales no cambian.
+    orig = clean.drop(clean.index[[5, 6]])
+    np.testing.assert_allclose(orig["cmg_usd_mwh"].to_numpy(), holed["cmg_usd_mwh"].to_numpy())
+
+
+def test_clean_linear_method_interpolates() -> None:
+    df = _make_df(10)
+    holed = df.drop(df.index[[3, 4]])
+    clean, _ = clean_and_reindex_utc(holed, method="linear")
+    np.testing.assert_allclose(clean["cmg_usd_mwh"].to_numpy(), df["cmg_usd_mwh"].to_numpy())
+
+
+def test_clean_large_gap_raises_or_reports() -> None:
+    df = _make_df(48)
+    holed = df.drop(df.index[10:15])  # hueco de 5 h > 3 h
+    with pytest.raises(ValueError, match="huecos"):
+        clean_and_reindex_utc(holed, max_gap_impute_hours=3)
+    out, audit = clean_and_reindex_utc(holed, max_gap_impute_hours=3, on_large_gap="report")
+    assert audit["n_large_gaps"] == 1 and audit["n_imputed_hours"] == 0
+    assert audit["gaps"][0]["n_hours"] == 5 and not audit["gaps"][0]["imputed"]
+    assert out["cmg_usd_mwh"].iloc[10:15].isna().all()  # no se inventan datos
+    assert not out["is_imputed"].any()
+    with pytest.raises(SchemaValidationError, match="NaN"):
+        validate_canonical_df(out)
+
+
+def test_clean_rejects_bad_input() -> None:
+    df = _make_df(10)
+    with pytest.raises(ValueError):
+        clean_and_reindex_utc(pd.concat([df, df.iloc[[3]]]))
+    two_nodes = df.copy()
+    two_nodes.loc[two_nodes.index[:3], "node"] = "Otro"
+    with pytest.raises(ValueError, match="único nodo"):
+        clean_and_reindex_utc(two_nodes)
+    with pytest.raises(ValueError):
+        clean_and_reindex_utc(df, max_gap_impute_hours=-1)
+
+
+def test_find_gaps() -> None:
+    idx = pd.date_range("2025-01-01", periods=10, freq="h", tz="UTC").delete([2, 3, 7])
+    gaps = find_gaps(idx)
+    assert [g["n_hours"] for g in gaps] == [2, 1]
+    assert gaps[0]["start"] == pd.Timestamp("2025-01-01 02:00", tz="UTC")
+    assert gaps[0]["end"] == pd.Timestamp("2025-01-01 03:00", tz="UTC")
+
+
+def test_parquet_roundtrip_and_validation(tmp_path: Path) -> None:
+    path, _ = _fall_file(tmp_path)
+    df = load_cen_tsv(path, NODE)
+    out = tmp_path / "processed" / "cmg_quillota.parquet"
+    save_processed_parquet(df, out)
+    loaded = load_processed_parquet(out)
+    assert loaded.index.equals(df.index)
+    assert loaded.index.freq is not None
+    for col in ("cmg_usd_mwh", "cmg_status", "node", "is_dst_repeated_hour", "is_post_jul2024_regime", "is_imputed"):
+        assert loaded[col].tolist() == df[col].tolist()
+    assert (pd.DatetimeIndex(loaded["timestamp_local"]).tz_convert("UTC") == loaded.index).all()
+
+    bad = df.drop(df.index[5])
+    bad_path = tmp_path / "bad.parquet"
+    with pytest.raises(SchemaValidationError):
+        save_processed_parquet(bad, bad_path)
+    assert not bad_path.exists()
+    bad.to_parquet(bad_path)  # escrito a mano, sin validación
+    with pytest.raises(SchemaValidationError):
+        load_processed_parquet(bad_path)
+
+
+# ---------------------------------------------------------------------------
+# validate_canonical_df
+# ---------------------------------------------------------------------------
+def test_validate_accepts_valid_df() -> None:
+    validate_canonical_df(_make_df())
+
+
+def test_validate_rejects_gap() -> None:
+    df = _make_df()
+    with pytest.raises(SchemaValidationError, match="Salto"):
+        validate_canonical_df(df.drop(df.index[10]))
+
+
+def test_validate_rejects_non_utc_and_naive_index() -> None:
+    df = _make_df()
+    local = df.copy()
+    local.index = local.index.tz_convert(TZ_LOCAL).rename("timestamp_utc")
+    with pytest.raises(SchemaValidationError, match="UTC"):
+        validate_canonical_df(local)
+    naive = df.copy()
+    naive.index = naive.index.tz_localize(None).rename("timestamp_utc")
+    with pytest.raises(SchemaValidationError, match="UTC"):
+        validate_canonical_df(naive)
+    with pytest.raises(SchemaValidationError, match="DatetimeIndex"):
+        validate_canonical_df(df.reset_index(drop=True))
+
+
+def test_validate_rejects_duplicates_and_unsorted() -> None:
+    df = _make_df()
+    with pytest.raises(SchemaValidationError, match="duplicados"):
+        validate_canonical_df(pd.concat([df, df.iloc[[7]]]).sort_index())
+    shuffled = df.iloc[::-1]
+    with pytest.raises(SchemaValidationError, match="creciente"):
+        validate_canonical_df(shuffled)
+
+
+def test_validate_rejects_nan_inf_and_bad_dtype() -> None:
+    df = _make_df()
+    nan_df = df.copy()
+    nan_df.iloc[3, nan_df.columns.get_loc("cmg_usd_mwh")] = np.nan
+    with pytest.raises(SchemaValidationError, match="NaN"):
+        validate_canonical_df(nan_df)
+    inf_df = df.copy()
+    inf_df.iloc[3, inf_df.columns.get_loc("cmg_usd_mwh")] = np.inf
+    with pytest.raises(SchemaValidationError, match="infinitos"):
+        validate_canonical_df(inf_df)
+    f32 = df.copy()
+    f32["cmg_usd_mwh"] = f32["cmg_usd_mwh"].astype(np.float32)
+    with pytest.raises(SchemaValidationError, match="float64"):
+        validate_canonical_df(f32)
+    int_flag = df.copy()
+    int_flag["is_imputed"] = int_flag["is_imputed"].astype(int)
+    with pytest.raises(SchemaValidationError, match="bool"):
+        validate_canonical_df(int_flag)
+
+
+def test_validate_rejects_missing_columns_status_and_incoherent_flags() -> None:
+    df = _make_df()
+    with pytest.raises(SchemaValidationError, match="Faltan columnas"):
+        validate_canonical_df(df.drop(columns=["node"]))
+    bad_status = df.copy()
+    bad_status["cmg_status"] = "Z"
+    with pytest.raises(SchemaValidationError, match="cmg_status"):
+        validate_canonical_df(bad_status)
+    bad_dst = df.copy()
+    bad_dst.iloc[4, bad_dst.columns.get_loc("is_dst_repeated_hour")] = True
+    with pytest.raises(SchemaValidationError, match="is_dst_repeated_hour"):
+        validate_canonical_df(bad_dst)
+    bad_regime = df.copy()
+    bad_regime["is_post_jul2024_regime"] = False
+    with pytest.raises(SchemaValidationError, match="is_post_jul2024_regime"):
+        validate_canonical_df(bad_regime)
+    bad_local = df.copy()
+    bad_local["timestamp_local"] = bad_local["timestamp_local"] + HOUR
+    with pytest.raises(SchemaValidationError, match="timestamp_local"):
+        validate_canonical_df(bad_local)
+
+
+# ---------------------------------------------------------------------------
+# CausalPriceView
+# ---------------------------------------------------------------------------
+def test_causal_view_never_returns_t_or_future() -> None:
+    df = _make_df(100)
+    view = CausalPriceView(df)
+    for k in (1, 2, 17, 50, 99):
+        t = df.index[k]
+        hist = view.history_until(t)
+        assert len(hist) == k
+        assert hist.index.max() == t - HOUR
+        assert (hist.index <= t - HOUR).all()
+        assert t not in hist.index
+        np.testing.assert_array_equal(hist.to_numpy(), df["cmg_usd_mwh"].iloc[:k].to_numpy())
+
+
+def test_causal_view_boundaries_and_timezone() -> None:
+    df = _make_df(24)
+    view = CausalPriceView(df)
+    assert view.history_until(df.index[0]).empty
+    assert len(view.history_until(df.index[-1] + 10 * HOUR)) == 24
+    t = df.index[10]
+    same = view.history_until(t.tz_convert(TZ_LOCAL))
+    pd.testing.assert_series_equal(same, view.history_until(t))
+    with pytest.raises(ValueError, match="tz-aware"):
+        view.history_until(pd.Timestamp("2025-07-01 12:00"))
+    assert len(view.history_window(t, 4)) == 4
+    assert view.history_window(t, 4).index.max() == t - HOUR
+
+
+def test_causal_view_ignores_changes_at_or_after_t() -> None:
+    df = _make_df(72)
+    t = df.index[40]
+    tampered = df.copy()
+    tampered.loc[tampered.index >= t, "cmg_usd_mwh"] = 1e9  # futuro manipulado
+    clean_hist = CausalPriceView(df).history_until(t)
+    tampered_hist = CausalPriceView(tampered).history_until(t)
+    pd.testing.assert_series_equal(clean_hist, tampered_hist)
+    assert tampered_hist.max() < 1e9
+    # No trivial: avanzar una hora sí incorpora el precio de t.
+    assert CausalPriceView(tampered).history_until(t + HOUR).iloc[-1] == 1e9
+
+
+def test_causal_view_is_isolated_from_source_and_outputs() -> None:
+    df = _make_df(48)
+    view = CausalPriceView(df)
+    t = df.index[30]
+    before = view.history_until(t).copy()
+    df["cmg_usd_mwh"] = -1.0  # mutar la fuente después de construir la vista
+    out = view.history_until(t)
+    pd.testing.assert_series_equal(before, out)
+    out.iloc[:] = 123.0  # mutar el resultado
+    pd.testing.assert_series_equal(before, view.history_until(t))
+
+
+def test_causal_view_accepts_series_and_validates() -> None:
+    df = _make_df(24)
+    assert len(CausalPriceView(df["cmg_usd_mwh"]).history_until(df.index[5])) == 5
+    with pytest.raises(SchemaValidationError):
+        CausalPriceView(df.drop(df.index[3]))
+
+
+# ---------------------------------------------------------------------------
+# Diagnósticos
+# ---------------------------------------------------------------------------
+def test_diagnostics_zero_fraction_spread_and_acf_exact() -> None:
+    days = 30
+    df = _profile_df(days)
+    stats = compute_market_diagnostics(df)
+    prof = _default_profile()
+
+    assert stats["n_hours"] == 24 * days
+    assert stats["zero_fraction"] == pytest.approx(5 / 24)  # 11:00-15:59 local en cero
+    assert stats["negative_fraction"] == 0.0
+    assert stats["imputation_rate"] == 0.0
+    assert stats["mean"] == pytest.approx(prof.mean())
+    # Spread = max(18-23h)=180 - min(10-16h)=0 en los 30 días.
+    assert stats["intraday_spread"]["n_days"] == days
+    assert stats["intraday_spread"]["mean"] == pytest.approx(180.0)
+    assert stats["intraday_spread"]["p90"] == pytest.approx(180.0)
+    # Serie periódica de 24 h con ciclos completos: r_k = (n - k) / n para k múltiplo de 24.
+    n = 24 * days
+    assert stats["autocorrelation"]["lag_24"] == pytest.approx((days - 1) / days)
+    assert stats["autocorrelation"]["lag_48"] == pytest.approx((n - 48) / n)
+    assert stats["autocorrelation"]["lag_168"] == pytest.approx((n - 168) / n)
+    assert -1.0 <= stats["autocorrelation"]["lag_1"] <= 1.0
+    assert stats["regime_breakdown"] is None  # solo tramo post 2024-07-15
+    q = stats["quantiles"]
+    assert q["p05"] == pytest.approx(np.quantile(df["cmg_usd_mwh"], 0.05))
+    assert q["p99"] == pytest.approx(np.quantile(df["cmg_usd_mwh"], 0.99))
+
+
+def test_diagnostics_spread_mean_and_p90_across_days() -> None:
+    days = 10
+    parts = []
+    for i in range(days):
+        prof = _default_profile()
+        prof[18:24] = 90.0
+        prof[20] = 100.0 + 10.0 * i  # peak diario creciente, mínimo solar = 0
+        parts.append(prof)
+    idx = pd.date_range("2025-07-01 04:00", periods=24 * days, freq="h", tz="UTC")
+    df = assemble_canonical_df(idx, NODE, np.concatenate(parts), "R", False)
+    expected = 100.0 + 10.0 * np.arange(days)
+    spreads = intraday_spreads(df)
+    np.testing.assert_allclose(spreads.to_numpy(), expected)
+    stats = compute_market_diagnostics(df)
+    assert stats["intraday_spread"]["mean"] == pytest.approx(145.0)
+    assert stats["intraday_spread"]["p90"] == pytest.approx(np.percentile(expected, 90))
+    assert stats["intraday_spread"]["p90"] == pytest.approx(181.0)
+
+
+def test_diagnostics_regime_flag_2024_07_15() -> None:
+    # 10 días locales: 10-14 jul (pre) y 15-19 jul (post); julio = UTC-4.
+    idx = pd.date_range("2024-07-10 04:00", periods=240, freq="h", tz="UTC")
+    values = np.concatenate([np.full(120, 100.0), np.tile(_default_profile(), 5)])
+    df = assemble_canonical_df(idx, NODE, values, "R", False)
+
+    first_post = df[df["is_post_jul2024_regime"]].index[0]
+    assert df.loc[first_post, "timestamp_local"] == pd.Timestamp("2024-07-15 00:00", tz=TZ_LOCAL)
+    # La regla usa la fecha local: 2024-07-15 00:00 UTC (= 14-jul 20:00 local) sigue en "pre".
+    assert not df.loc[pd.Timestamp("2024-07-15 00:00", tz="UTC"), "is_post_jul2024_regime"]
+
+    stats = compute_market_diagnostics(df)
+    bd = stats["regime_breakdown"]
+    assert bd is not None
+    assert bd["pre"]["n_hours"] == 120 and bd["post"]["n_hours"] == 120
+    assert bd["pre"]["mean"] == pytest.approx(100.0)
+    assert bd["pre"]["zero_fraction"] == 0.0
+    assert bd["post"]["zero_fraction"] == pytest.approx(5 / 24)
+    assert bd["post"]["mean"] == pytest.approx(_default_profile().mean())
+    assert bd["post"]["intraday_spread"]["mean"] == pytest.approx(180.0)
+    assert bd["pre"]["intraday_spread"]["mean"] == pytest.approx(0.0)
+    assert stats["regime_cutoff"] == "2024-07-15"
+
+
+def test_diagnostics_counts_negative_and_imputed() -> None:
+    idx = pd.date_range("2025-07-01 04:00", periods=240, freq="h", tz="UTC")
+    values = np.full(240, 50.0)
+    values[:12] = 0.0
+    values[12:18] = -5.0
+    imputed = np.zeros(240, dtype=bool)
+    imputed[100:106] = True
+    df = assemble_canonical_df(idx, NODE, values, "R", imputed)
+    stats = compute_market_diagnostics(df)
+    assert stats["zero_fraction"] == pytest.approx(18 / 240)  # incluye negativas
+    assert stats["negative_fraction"] == pytest.approx(6 / 240)
+    assert stats["n_imputed"] == 6
+    assert stats["imputation_rate"] == pytest.approx(6 / 240)
+
+
+def test_autocorrelation_edge_cases() -> None:
+    x = np.arange(10, dtype=float)
+    assert np.isnan(autocorrelation(x, 10))
+    assert np.isnan(autocorrelation(np.ones(10), 1))
+    with pytest.raises(ValueError):
+        autocorrelation(x, 0)
+
+
+def test_diagnostics_rejects_non_canonical_and_formats_report() -> None:
+    df = _profile_df(10)
+    with pytest.raises(SchemaValidationError):
+        compute_market_diagnostics(df.drop(df.index[3]))
+    report = format_diagnostics_report(compute_market_diagnostics(df))
+    assert NODE in report and "Horas totales" in report and "no aplica" in report
+    idx = pd.date_range("2024-07-10 04:00", periods=240, freq="h", tz="UTC")
+    both = assemble_canonical_df(idx, NODE, np.tile(_default_profile(), 10), "R", False)
+    report2 = format_diagnostics_report(compute_market_diagnostics(both))
+    assert "pre" in report2 and "post" in report2 and "Spread p90" in report2

@@ -1,0 +1,206 @@
+"""Diagnóstico estadístico ex-post de series horarias de CMg de un nodo.
+
+Aviso de causalidad: estas estadísticas usan **toda** la muestra (momentos,
+cuantiles, autocorrelación). Son descriptivas y no deben alimentar decisiones
+ni pronósticos dentro de un backtest; para eso use ``CausalPriceView``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Final, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+from data.schema import CMG_COLUMN, REGIME_CHANGE_LOCAL_DATE, validate_canonical_df
+
+ZERO_TOL: Final[float] = 1e-6
+ACF_LAGS: Final[Tuple[int, ...]] = (1, 2, 24, 48, 168)
+QUANTILES: Final[Dict[str, float]] = {
+    "p05": 0.05,
+    "p25": 0.25,
+    "p50": 0.50,
+    "p75": 0.75,
+    "p95": 0.95,
+    "p99": 0.99,
+}
+EVENING_HOURS: Final[Tuple[int, int]] = (18, 23)  # hora local, ambos inclusive
+SOLAR_HOURS: Final[Tuple[int, int]] = (10, 16)  # hora local, ambos inclusive
+
+
+def autocorrelation(x: np.ndarray, lag: int) -> float:
+    """Autocorrelación muestral estándar (denominador común, sesgada).
+
+    ``r_k = sum_{t>=k} (x_t - m)(x_{t-k} - m) / sum_t (x_t - m)^2``.
+    Devuelve NaN si ``lag >= n`` o la varianza es nula.
+    """
+    if lag <= 0:
+        raise ValueError("lag debe ser > 0.")
+    if lag >= len(x):
+        return float("nan")
+    dev = x - x.mean()
+    denom = float(dev @ dev)
+    if denom == 0.0:
+        return float("nan")
+    return float(dev[lag:] @ dev[:-lag] / denom)
+
+
+def intraday_spreads(df: pd.DataFrame) -> pd.Series:
+    """Spread diario: ``max`` punta (18:00-23:59) - ``min`` solar (10:00-16:59).
+
+    Horas y fecha son locales (``America/Santiago``). Solo cuenta días con
+    ambas ventanas completas (>= 6 h de punta y >= 7 h solares; el día de 25 h
+    tiene 7 h en la punta).
+
+    Returns:
+        Serie indexada por fecha local con el spread [USD/MWh].
+    """
+    local = df["timestamp_local"]
+    hour = local.dt.hour
+    day = local.dt.tz_localize(None).dt.normalize()
+    price = df[CMG_COLUMN]
+    ev_mask = (hour >= EVENING_HOURS[0]) & (hour <= EVENING_HOURS[1])
+    so_mask = (hour >= SOLAR_HOURS[0]) & (hour <= SOLAR_HOURS[1])
+    evening = price[ev_mask].groupby(day[ev_mask]).agg(["max", "count"])
+    solar = price[so_mask].groupby(day[so_mask]).agg(["min", "count"])
+    both = evening.join(solar, how="inner", suffixes=("_ev", "_so"))
+    both = both[(both["count_ev"] >= 6) & (both["count_so"] >= 7)]
+    return (both["max"] - both["min"]).rename("intraday_spread_usd_mwh")
+
+
+def _spread_summary(df: pd.DataFrame) -> Dict[str, float]:
+    spreads = intraday_spreads(df)
+    if spreads.empty:
+        return {"n_days": 0, "mean": float("nan"), "p90": float("nan")}
+    return {
+        "n_days": int(len(spreads)),
+        "mean": float(spreads.mean()),
+        "p90": float(np.percentile(spreads.to_numpy(), 90)),
+    }
+
+
+def _regime_stats(sub: pd.DataFrame) -> Dict[str, Any]:
+    cmg = sub[CMG_COLUMN]
+    return {
+        "n_hours": int(len(cmg)),
+        "mean": float(cmg.mean()),
+        "std": float(cmg.std()),
+        "p50": float(cmg.quantile(0.50)),
+        "p95": float(cmg.quantile(0.95)),
+        "zero_fraction": float((cmg <= ZERO_TOL).mean()),
+        "negative_fraction": float((cmg < 0.0).mean()),
+        "intraday_spread": _spread_summary(sub),
+    }
+
+
+def compute_market_diagnostics(df: pd.DataFrame) -> Dict[str, Any]:
+    """Calcula estadísticas de microestructura de precios de un nodo.
+
+    Definiciones:
+      * ``zero_fraction``: fracción con ``cmg <= 1e-6`` (**incluye** valores
+        negativos); ``negative_fraction``: fracción con ``cmg < 0``.
+      * ``skewness`` y ``excess_kurtosis``: estimadores insesgados de pandas
+        (kurtosis de Fisher, normal = 0).
+      * ``intraday_spread``: ver ``intraday_spreads``.
+      * ``autocorrelation``: lags en horas (serie validada continua).
+      * ``regime_breakdown``: solo si hay horas pre y post ``2024-07-15``.
+
+    Args:
+        df: DataFrame canónico (se valida con ``validate_canonical_df``).
+
+    Returns:
+        Diccionario anidado con tipos nativos de Python.
+
+    Raises:
+        SchemaValidationError: Si ``df`` no es canónico.
+    """
+    validate_canonical_df(df)
+    cmg = df[CMG_COLUMN]
+    x = cmg.to_numpy(dtype=np.float64)
+    n = len(x)
+    post = df["is_post_jul2024_regime"].to_numpy()
+    breakdown: Optional[Dict[str, Any]] = None
+    if post.any() and (~post).any():
+        breakdown = {"pre": _regime_stats(df[~post]), "post": _regime_stats(df[post])}
+
+    return {
+        "node": str(df["node"].iloc[0]),
+        "start_utc": df.index[0].isoformat(),
+        "end_utc": df.index[-1].isoformat(),
+        "n_hours": int(n),
+        "n_imputed": int(df["is_imputed"].sum()),
+        "imputation_rate": float(df["is_imputed"].mean()),
+        "zero_fraction": float((cmg <= ZERO_TOL).mean()),
+        "negative_fraction": float((cmg < 0.0).mean()),
+        "mean": float(cmg.mean()),
+        "std": float(cmg.std()),
+        "quantiles": {name: float(cmg.quantile(q)) for name, q in QUANTILES.items()},
+        "skewness": float(cmg.skew()),
+        "excess_kurtosis": float(cmg.kurt()),
+        "intraday_spread": _spread_summary(df),
+        "autocorrelation": {f"lag_{k}": autocorrelation(x, k) for k in ACF_LAGS},
+        "regime_cutoff": str(REGIME_CHANGE_LOCAL_DATE.date()),
+        "regime_breakdown": breakdown,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reporte
+# ---------------------------------------------------------------------------
+def _num(value: float, fmt: str = ".2f") -> str:
+    return "n/a" if value is None or (isinstance(value, float) and np.isnan(value)) else format(value, fmt)
+
+
+def _pct(value: float) -> str:
+    return "n/a" if np.isnan(value) else f"{100.0 * value:.2f}%"
+
+
+def format_diagnostics_report(stats: Dict[str, Any]) -> str:
+    """Formatea el diccionario de diagnóstico como texto sobrio para terminal."""
+    q = stats["quantiles"]
+    sp = stats["intraday_spread"]
+    acf = stats["autocorrelation"]
+    lines = [
+        "=" * 64,
+        f"DIAGNÓSTICO CMg — nodo {stats['node']}",
+        "=" * 64,
+        f"Periodo (UTC)      : {stats['start_utc']} -> {stats['end_utc']}",
+        f"Horas totales      : {stats['n_hours']}",
+        f"Horas imputadas    : {stats['n_imputed']} ({_pct(stats['imputation_rate'])})",
+        "-" * 64,
+        f"Horas cmg <= 1e-6  : {_pct(stats['zero_fraction'])}   (incluye negativas)",
+        f"Horas cmg < 0      : {_pct(stats['negative_fraction'])}",
+        "-" * 64,
+        f"Media / Desv.est.  : {_num(stats['mean'])} / {_num(stats['std'])} USD/MWh",
+        "Cuantiles          : " + "  ".join(f"{k}={_num(v)}" for k, v in q.items()),
+        f"Asimetría          : {_num(stats['skewness'], '.3f')}",
+        f"Curtosis en exceso : {_num(stats['excess_kurtosis'], '.3f')}",
+        "-" * 64,
+        f"Spread intradiario (punta 18-23h - solar 10-16h, hora local), {sp['n_days']} días",
+        f"  media / p90      : {_num(sp['mean'])} / {_num(sp['p90'])} USD/MWh",
+        "-" * 64,
+        "Autocorrelación    : " + "  ".join(f"{k.replace('lag_', 'L')}={_num(v, '.3f')}" for k, v in acf.items()),
+    ]
+    breakdown = stats.get("regime_breakdown")
+    lines.append("-" * 64)
+    if breakdown is None:
+        lines.append(f"Desglose pre/post {stats['regime_cutoff']}: no aplica (un solo tramo en la serie)")
+    else:
+        lines.append(f"Desglose pre/post {stats['regime_cutoff']} (fecha local Chile)")
+        header = f"  {'':<22}{'pre':>12}{'post':>12}"
+        lines.append(header)
+        rows = (
+            ("Horas", lambda s: str(s["n_hours"])),
+            ("Media USD/MWh", lambda s: _num(s["mean"])),
+            ("Desv.est. USD/MWh", lambda s: _num(s["std"])),
+            ("p50 USD/MWh", lambda s: _num(s["p50"])),
+            ("p95 USD/MWh", lambda s: _num(s["p95"])),
+            ("Horas <= 1e-6", lambda s: _pct(s["zero_fraction"])),
+            ("Horas < 0", lambda s: _pct(s["negative_fraction"])),
+            ("Spread medio", lambda s: _num(s["intraday_spread"]["mean"])),
+            ("Spread p90", lambda s: _num(s["intraday_spread"]["p90"])),
+        )
+        for label, fn in rows:
+            lines.append(f"  {label:<22}{fn(breakdown['pre']):>12}{fn(breakdown['post']):>12}")
+    lines.append("=" * 64)
+    return "\n".join(lines)
