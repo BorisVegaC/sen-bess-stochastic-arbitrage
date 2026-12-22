@@ -1,6 +1,14 @@
-"""Ingesta y limpieza temporal de series horarias de CMg del CEN.
+"""Ingesta y limpieza temporal de series de CMg del CEN (TSV, tablas y API v4).
 
-Convención horaria
+Dos convenciones horarias distintas
+-----------------------------------
+* **API v4** (``api_records_to_canonical_df``): ``hra`` = 0..23 y ``min`` =
+  0/15/30/45 son el **inicio** del intervalo, en reloj de pared local.
+  ``fecha_hora`` viene truncada a la hora (``HH:00``) en los 4 cuartos;
+  ``fecha_minuto`` es el campo que incluye los minutos.
+* **TSV del portal** (``load_cen_tsv``): ``hora`` = 1..25, **fin** de intervalo.
+
+Convención del TSV
 ------------------
 La columna ``hora`` del portal CEN se interpreta como **hora de fin de
 intervalo**: ``hora=1`` es el intervalo local ``[00:00, 01:00)``. Cada par
@@ -30,18 +38,25 @@ import logging
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Final, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
 from data.schema import (
+    CLP_COLUMN,
     CMG_COLUMN,
     HOUR,
     INDEX_NAME,
     TZ_LOCAL,
+    VERSION_COLUMN,
+    Freq,
     SchemaValidationError,
     assemble_canonical_df,
+    compute_dst_repeated_flag,
+    dst_transition_days,
+    local_day_hours,
+    local_day_start_utc,
     normalize_status,
     validate_canonical_df,
     validate_index_utc,
@@ -69,6 +84,25 @@ _COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "node": ("barra", "nodo", "node", "nombre_barra"),
 }
 _EMPTY_TOKENS = frozenset({"", "nan", "na", "null", "none", "-"})
+
+DstMissingPolicy = Literal["raise", "ffill"]
+QUARTER: Final[pd.Timedelta] = pd.Timedelta(minutes=15)
+IMPUTED_VERSION: Final[str] = "IMPUTED"
+MIXED_VERSION: Final[str] = "MIXED"
+API_REQUIRED_KEYS: Final[Tuple[str, ...]] = ("barra_transf", "fecha", "hra", "min", "cmg_usd_mwh_")
+API_VERSION_TO_STATUS: Final[Dict[str, str]] = {"REAL-DEF": "R", "REAL-PRE": "P", "EN LINEA": "E"}
+
+
+class DataGapError(ValueError):
+    """Hay intervalos faltantes que la política vigente no permite imputar.
+
+    Attributes:
+        audit: Auditoría completa de la conversión.
+    """
+
+    def __init__(self, message: str, audit: Dict[str, Any]) -> None:
+        super().__init__(message)
+        self.audit: Dict[str, Any] = audit
 
 
 # ---------------------------------------------------------------------------
@@ -164,11 +198,6 @@ def _parse_hours(series: pd.Series) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # Mapeo (fecha local, hora) -> UTC
 # ---------------------------------------------------------------------------
-def _local_day_start_utc(day: pd.Timestamp) -> pd.Timestamp:
-    """Primer instante (UTC) del día local ``day`` (maneja 00:00 inexistente)."""
-    return day.tz_localize(TZ_LOCAL, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
-
-
 def _wall_clock_to_utc(day: pd.Timestamp, hours: np.ndarray) -> pd.DatetimeIndex:
     """Mapea ``hora`` a reloj de pared local ``(hora-1):00`` y resuelve la ambigüedad."""
     walls = pd.DatetimeIndex(day + pd.to_timedelta(hours - 1, unit="h"))
@@ -214,8 +243,8 @@ def map_local_hours_to_utc(dates: pd.DatetimeIndex, hours: np.ndarray) -> pd.Dat
     groups = pd.Series(np.arange(n)).groupby(np.asarray(dates.values), sort=False).indices
     for day64, pos in groups.items():
         day = pd.Timestamp(day64)
-        start = _local_day_start_utc(day)
-        n_day = int((_local_day_start_utc(day + pd.Timedelta(days=1)) - start) / HOUR)
+        start = local_day_start_utc(day)
+        n_day = local_day_hours(day)
         day_hours = hours[pos]
         if np.array_equal(np.sort(day_hours), np.arange(1, n_day + 1)):
             utc = pd.DatetimeIndex(start + pd.to_timedelta(day_hours - 1, unit="h"))
@@ -406,7 +435,9 @@ def load_generic_tabular(
     path = Path(filepath)
     suffix = path.suffix.lower()
     if suffix in (".xlsx", ".xlsm", ".xls"):
-        raw = pd.read_excel(path, sheet_name=sheet_name)
+        raw = pd.read_excel(
+            path, sheet_name=sheet_name, engine=None if suffix == ".xls" else "openpyxl"
+        )
     elif suffix in (".csv", ".tsv", ".txt"):
         if sep is None and suffix == ".tsv":
             sep = "\t"
@@ -541,28 +572,367 @@ def clean_and_reindex_utc(
 
 
 # ---------------------------------------------------------------------------
+# API v4 (15 min)
+# ---------------------------------------------------------------------------
+def _check_stamp(raw: pd.DataFrame, column: str, expected: pd.Series, source: str) -> None:
+    """Exige que ``column`` (``YYYY-MM-DD HH:MM``), si trae valor, coincida con ``expected``."""
+    if column not in raw.columns:
+        return
+    stamped = pd.to_datetime(raw[column], format="%Y-%m-%d %H:%M", errors="coerce")
+    clash = raw[column].notna() & (stamped != expected)
+    if clash.any():
+        raise ValueError(
+            f"{int(clash.sum())} registros con '{column}' distinta de {source}, "
+            f"p.ej. {raw[column][clash].iloc[0]!r}."
+        )
+
+
+def _api_frame(records: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+    """Valida los campos de la API y devuelve ``wall, node, cmg, clp, version``."""
+    if not records:
+        raise ValueError("No hay registros de la API que convertir.")
+    raw = pd.DataFrame.from_records(list(records))
+    missing = [k for k in API_REQUIRED_KEYS if k not in raw.columns]
+    if missing:
+        raise ValueError(f"Faltan llaves en los registros de la API: {missing}.")
+    if raw["barra_transf"].isna().any():
+        raise ValueError("Hay registros con 'barra_transf' nulo.")
+    try:
+        day = pd.to_datetime(raw["fecha"], format="%Y-%m-%d")
+        hour = pd.to_numeric(raw["hra"]).astype("float64")
+        minute = pd.to_numeric(raw["min"]).astype("float64")
+        cmg = pd.to_numeric(raw["cmg_usd_mwh_"]).astype("float64")
+        clp = (
+            pd.to_numeric(raw["cmg_clp_kwh_"]).astype("float64")
+            if "cmg_clp_kwh_" in raw.columns
+            else pd.Series(np.nan, index=raw.index)
+        )
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Registros de la API con formato inválido: {exc}") from exc
+    if day.isna().any() or not hour.isin(range(24)).all() or not minute.isin((0, 15, 30, 45)).all():
+        raise ValueError("Se esperaba 'fecha' no nula, 'hra' en 0..23 y 'min' en {0, 15, 30, 45}.")
+    hour_start = day + pd.to_timedelta(hour, unit="h")
+    wall = hour_start + pd.to_timedelta(minute, unit="min")
+    _check_stamp(raw, "fecha_hora", hour_start, "fecha/hra")
+    _check_stamp(raw, "fecha_minuto", wall, "fecha/hra/min")
+    version = raw["version"] if "version" in raw.columns else pd.Series("UNKNOWN", index=raw.index)
+    return pd.DataFrame(
+        {
+            "wall": wall,
+            "node": raw["barra_transf"].astype(str),
+            "cmg": cmg,
+            "clp": clp,
+            "version": version.fillna("UNKNOWN").astype(str).str.strip(),
+        }
+    )
+
+
+def audit_dst_rows(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Cuenta las filas crudas de la API en cada día de cambio de hora presente.
+
+    No interpreta ni corrige nada, por lo que sirve como evidencia aunque la
+    conversión posterior falle.
+
+    Returns:
+        Un dict por día con filas esperadas, recibidas y conteo por ``hra``.
+    """
+    counts: Dict[str, Dict[int, int]] = {}
+    for record in records:
+        hours = counts.setdefault(str(record["fecha"]), {})
+        hour = int(record["hra"])
+        hours[hour] = hours.get(hour, 0) + 1
+    if not counts:
+        return []
+    out: List[Dict[str, Any]] = []
+    for day, n_hours in dst_transition_days(
+        pd.Timestamp(min(counts)), pd.Timestamp(max(counts))
+    ).items():
+        by_hour = counts.get(day.isoformat(), {})
+        n_rows = sum(by_hour.values())
+        out.append(
+            {
+                "date": day.isoformat(),
+                "transition": "otoño (25 h)" if n_hours == 25 else "primavera (23 h)",
+                "expected_rows": 4 * n_hours,
+                "api_rows": n_rows,
+                "difference": n_rows - 4 * n_hours,
+                "rows_hra_0": by_hour.get(0, 0),
+                "rows_hra_23": by_hour.get(23, 0),
+            }
+        )
+    return out
+
+
+def _drop_exact_duplicates(frame: pd.DataFrame, ambiguous: np.ndarray) -> pd.DataFrame:
+    """Elimina repeticiones idénticas fuera de la hora ambigua; si difieren, error."""
+    repeated = frame["wall"].duplicated(keep=False).to_numpy() & ~ambiguous
+    if not repeated.any():
+        return frame
+    rows = frame[repeated]
+    if rows.drop_duplicates().shape[0] != rows["wall"].nunique():
+        raise ValueError(
+            "Registros contradictorios para el mismo intervalo, "
+            f"p.ej. {rows['wall'].iloc[0]} (valores o versiones distintas)."
+        )
+    keep = ~(repeated & frame["wall"].duplicated(keep="first").to_numpy())
+    return frame[keep]
+
+
+def _resolve_passes(frame: pd.DataFrame, ambiguous: np.ndarray) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+    """Asigna primera/segunda pasada en la hora repetida, por orden de aparición.
+
+    Returns:
+        Máscara "primera pasada" por fila y un resumen por día ambiguo.
+    """
+    first_pass = np.ones(len(frame), dtype=bool)
+    summary: List[Dict[str, Any]] = []
+    if not ambiguous.any():
+        return first_pass, summary
+    amb = frame[ambiguous]
+    occurrence = amb.groupby("wall").cumcount().to_numpy()
+    first_pass[ambiguous] = occurrence == 0
+    for day, group in amb.groupby(amb["wall"].dt.normalize()):
+        counts = group["wall"].value_counts()
+        if len(counts) != 4 or counts.nunique() != 1 or counts.iloc[0] > 2:
+            raise ValueError(
+                f"Hora repetida incompleta el {day.date()}: {len(group)} registros "
+                "(se esperaban 8, o 4 si la API omite una pasada); no se puede asignar."
+            )
+        both = int(counts.iloc[0]) == 2
+        summary.append(
+            {
+                "date": str(day.date()),
+                "resolution": "both_passes" if both else "single_pass_assumed_first",
+                "passes_identical": bool(group.groupby("wall")["cmg"].nunique().eq(1).all()) if both else None,
+            }
+        )
+    return first_pass, summary
+
+
+def _mask_runs(mask: np.ndarray, index: pd.DatetimeIndex) -> List[Tuple[int, int, Dict[str, Any]]]:
+    """Tramos contiguos ``True`` como ``(inicio, fin_exclusivo, descripción)``."""
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], mask, [False])).astype(np.int8)))
+    return [
+        (
+            int(i),
+            int(j),
+            {
+                "start": index[i].isoformat(),
+                "end": index[j - 1].isoformat(),
+                "n_intervals": int(j - i),
+                "n_hours": float((j - i) * QUARTER / HOUR),
+                "imputed": False,
+            },
+        )
+        for i, j in zip(edges[::2], edges[1::2])
+    ]
+
+
+def api_records_to_canonical_df(
+    records: Sequence[Mapping[str, Any]],
+    node: Optional[str] = None,
+    *,
+    dst_missing_policy: DstMissingPolicy = "raise",
+    max_gap_impute_hours: float = 0.0,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Convierte registros JSON de la API v4 al esquema canónico de 15 min.
+
+    Hora repetida de otoño: con 8 registros, la primera aparición de cada
+    minuto es la primera pasada. La API v4 entrega solo 4 (verificado con el
+    4-abr-2026: 96 filas de 100) sin indicar cuál pasada; se **supone** que la recibida es la primera y la segunda queda como
+    hueco DST, sujeto a ``dst_missing_policy``. Otros huecos solo se imputan si
+    duran ``<= max_gap_impute_hours`` (0 = nunca). Toda imputación es ffill
+    (causal), marca ``is_imputed`` y usa ``version="IMPUTED"``.
+
+    Args:
+        records: Registros de ``/costo-marginal-{real,online}/v4``.
+        node: ``barra_transf`` esperada; ``None`` exige que sea única.
+        dst_missing_policy: ``raise`` (defecto) o ``ffill``.
+        max_gap_impute_hours: Máximo hueco no DST imputable [h].
+
+    Returns:
+        Tupla ``(df_15min, auditoría)``.
+
+    Raises:
+        DataGapError: Huecos no imputables (lleva ``audit``).
+        ValueError: Registros inválidos, contradictorios u horas inexistentes.
+    """
+    if dst_missing_policy not in ("raise", "ffill"):
+        raise ValueError("dst_missing_policy debe ser 'raise' o 'ffill'.")
+    if not max_gap_impute_hours >= 0.0:
+        raise ValueError("max_gap_impute_hours debe ser >= 0.")
+    frame = _api_frame(records)
+    nodes = sorted(frame["node"].unique())
+    if len(nodes) != 1 or (node is not None and nodes[0] != node):
+        raise ValueError(f"Se esperaba una única barra ({node or 'cualquiera'}); hay {nodes[:5]}.")
+
+    walls = pd.DatetimeIndex(frame["wall"])
+    nonexistent = np.asarray(walls.tz_localize(TZ_LOCAL, ambiguous=True, nonexistent="NaT").isna())
+    if nonexistent.any():
+        raise ValueError(
+            f"{int(nonexistent.sum())} registros en una hora local inexistente (inicio de DST), "
+            f"p.ej. {walls[nonexistent][0]}; no se reasignan ni descartan en silencio."
+        )
+    ambiguous = np.asarray(walls.tz_localize(TZ_LOCAL, ambiguous="NaT", nonexistent="NaT").isna())
+    n_raw = len(frame)
+    input_sorted = bool(walls.is_monotonic_increasing)
+    frame["ambiguous"] = ambiguous
+    frame = _drop_exact_duplicates(frame, ambiguous)
+    ambiguous = frame.pop("ambiguous").to_numpy(dtype=bool)
+    first_pass, passes = _resolve_passes(frame, ambiguous)
+    if passes and not input_sorted:
+        _LOG.warning("Registros fuera de orden cronológico: la asignación de pasadas DST es menos confiable.")
+
+    utc = pd.DatetimeIndex(frame["wall"]).tz_localize(TZ_LOCAL, ambiguous=first_pass).tz_convert("UTC")
+    observed = frame.set_index(utc).sort_index()
+    n_null = int(observed["cmg"].isna().sum())
+    observed = observed[observed["cmg"].notna()]
+    if observed.empty:
+        raise ValueError("Ningún registro de la API trae CMg.")
+
+    last = observed.index[-1]
+    for info in passes:
+        if info["resolution"] != "both_passes":  # la hora omitida debe quedar en la grilla
+            last = max(last, local_day_start_utc(pd.Timestamp(info["date"]) + pd.Timedelta(days=1)) - QUARTER)
+    grid = pd.date_range(observed.index[0], last, freq="15min", name=INDEX_NAME)
+    full = observed.reindex(grid)
+    is_missing = full["cmg"].isna().to_numpy()
+    repeated = compute_dst_repeated_flag(grid)
+    dst_runs = _mask_runs(is_missing & repeated, grid)
+    other_runs = _mask_runs(is_missing & ~repeated, grid)
+
+    audit: Dict[str, Any] = {
+        "node": nodes[0],
+        "n_records": n_raw,
+        "n_exact_duplicates_dropped": n_raw - len(frame),
+        "n_null_cmg": n_null,
+        "input_sorted": input_sorted,
+        "n_grid_intervals": len(grid),
+        "n_missing_intervals": int(is_missing.sum()),
+        "n_imputed_intervals": 0,
+        "dst_missing_policy": dst_missing_policy,
+        "max_gap_impute_hours": float(max_gap_impute_hours),
+        "versions": {str(k): int(v) for k, v in observed["version"].value_counts().items()},
+        "coverage_start_utc": grid[0].isoformat(),
+        "coverage_end_utc": grid[-1].isoformat(),
+        "dst_days": audit_dst_rows(records),
+        "dst_repeated_hour": passes,
+        "dst_missing": [info for _, _, info in dst_runs],
+        "gaps": [info for _, _, info in other_runs],
+    }
+    blocked = [i for _, _, i in other_runs if i["n_hours"] > max_gap_impute_hours]
+    if blocked:
+        shown = [(g["start"], g["n_hours"]) for g in blocked[:5]]
+        raise DataGapError(
+            f"{len(blocked)} huecos fuera de DST de más de {max_gap_impute_hours:g} h "
+            f"(inicio UTC, horas): {shown}.",
+            audit,
+        )
+    if dst_runs and dst_missing_policy == "raise":
+        raise DataGapError(
+            f"La API omite la hora repetida de otoño: {[i['start'] for _, _, i in dst_runs]} (UTC). "
+            "Use dst_missing_policy='ffill' para imputarla de forma causal y marcada.",
+            audit,
+        )
+    for _, _, info in (*dst_runs, *other_runs):
+        info["imputed"] = True
+        _LOG.warning("Hueco imputado (ffill): %s a %s UTC.", info["start"], info["end"])
+    audit["n_imputed_intervals"] = int(is_missing.sum())
+
+    version = full["version"].to_numpy(dtype=object).copy()
+    version[is_missing] = IMPUTED_VERSION
+    clp = np.where(is_missing, full["clp"].where(~is_missing).ffill(), full["clp"])
+    out = assemble_canonical_df(
+        grid,
+        nodes[0],
+        full["cmg"].ffill().to_numpy(),
+        [API_VERSION_TO_STATUS.get(str(v).upper(), "UNKNOWN") for v in version],
+        is_missing,
+        {CLP_COLUMN: clp, VERSION_COLUMN: version},
+    )
+    validate_canonical_df(out, expected_freq="15min")
+    return out, audit
+
+
+def resample_15min_to_hourly(
+    df_15m: pd.DataFrame, *, incomplete_edges: Literal["raise", "drop"] = "raise"
+) -> pd.DataFrame:
+    """Promedia los 4 cuartos de cada hora, etiquetada por su inicio (UTC).
+
+    ``is_imputed`` es ``True`` si algún cuarto fue imputado. ``cmg_status`` y
+    ``version`` se conservan solo si los 4 coinciden (si no, ``UNKNOWN`` y
+    ``MIXED``).
+
+    Args:
+        df_15m: DataFrame canónico de 15 min.
+        incomplete_edges: Ante horas parciales al inicio o final: ``raise``
+            (defecto) o ``drop``.
+
+    Raises:
+        SchemaValidationError: Si la entrada no es canónica de 15 min.
+        ValueError: Si hay horas parciales y ``incomplete_edges="raise"``.
+    """
+    if incomplete_edges not in ("raise", "drop"):
+        raise ValueError("incomplete_edges debe ser 'raise' o 'drop'.")
+    validate_canonical_df(df_15m, expected_freq="15min")
+    head = (4 - df_15m.index[0].minute // 15) % 4
+    tail = (len(df_15m) - head) % 4
+    if head or tail:
+        if incomplete_edges == "raise":
+            raise ValueError(f"Horas parciales: {head} cuartos al inicio y {tail} al final.")
+        df_15m = df_15m.iloc[head : len(df_15m) - tail]
+        if df_15m.empty:
+            raise ValueError("No queda ninguna hora completa.")
+
+    def quarters(column: str) -> np.ndarray:
+        return df_15m[column].to_numpy().reshape(-1, 4)
+
+    def common(column: str, mixed: str) -> np.ndarray:
+        values = quarters(column).astype(object)
+        return np.where((values == values[:, :1]).all(axis=1), values[:, 0], mixed)
+
+    optional: Dict[str, np.ndarray] = {}
+    if CLP_COLUMN in df_15m.columns:
+        optional[CLP_COLUMN] = quarters(CLP_COLUMN).mean(axis=1)
+    if VERSION_COLUMN in df_15m.columns:
+        optional[VERSION_COLUMN] = common(VERSION_COLUMN, MIXED_VERSION)
+    out = assemble_canonical_df(
+        pd.DatetimeIndex(df_15m.index[::4], freq="h"),
+        str(df_15m["node"].iloc[0]),
+        quarters(CMG_COLUMN).mean(axis=1),
+        common("cmg_status", "UNKNOWN"),
+        quarters("is_imputed").any(axis=1),
+        optional,
+    )
+    validate_canonical_df(out)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Persistencia
 # ---------------------------------------------------------------------------
-def save_processed_parquet(df: pd.DataFrame, output_path: PathLike) -> Path:
+def save_processed_parquet(
+    df: pd.DataFrame, output_path: PathLike, expected_freq: Freq = "1h"
+) -> Path:
     """Valida el esquema canónico y guarda el DataFrame en Parquet.
 
     Raises:
         SchemaValidationError: Si ``df`` no cumple el esquema (no escribe).
     """
-    validate_canonical_df(df)
+    validate_canonical_df(df, expected_freq=expected_freq)
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(path, engine="pyarrow", index=True)
     return path
 
 
-def load_processed_parquet(filepath: PathLike) -> pd.DataFrame:
+def load_processed_parquet(filepath: PathLike, expected_freq: Freq = "1h") -> pd.DataFrame:
     """Lee un Parquet procesado y lo valida contra el esquema canónico.
 
     Raises:
         SchemaValidationError: Si el archivo no cumple el esquema.
     """
     df = pd.read_parquet(filepath, engine="pyarrow")
-    validate_canonical_df(df)
-    df.index = pd.DatetimeIndex(df.index, freq="h", name=INDEX_NAME)
+    validate_canonical_df(df, expected_freq=expected_freq)
+    df.index = pd.DatetimeIndex(df.index, freq=expected_freq, name=INDEX_NAME)
     return df

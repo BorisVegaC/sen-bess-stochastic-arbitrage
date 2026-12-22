@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from data.cen_loader import (
+    DataGapError,
     _parse_number,
+    api_records_to_canonical_df,
+    audit_dst_rows,
     clean_and_reindex_utc,
     find_gaps,
     load_cen_tsv,
     load_generic_tabular,
     load_processed_parquet,
+    resample_15min_to_hourly,
     save_processed_parquet,
 )
 from data.diagnostics import (
     autocorrelation,
     compute_market_diagnostics,
     format_diagnostics_report,
+    format_resolution_comparison,
     intraday_spreads,
 )
 from data.schema import (
@@ -30,6 +35,7 @@ from data.schema import (
     CausalPriceView,
     SchemaValidationError,
     assemble_canonical_df,
+    dst_transition_days,
     validate_canonical_df,
 )
 
@@ -611,3 +617,336 @@ def test_diagnostics_rejects_non_canonical_and_formats_report() -> None:
     both = assemble_canonical_df(idx, NODE, np.tile(_default_profile(), 10), "R", False)
     report2 = format_diagnostics_report(compute_market_diagnostics(both))
     assert "pre" in report2 and "post" in report2 and "Spread p90" in report2
+
+
+# ---------------------------------------------------------------------------
+# Fase 2.6: API v4 de 15 minutos
+# ---------------------------------------------------------------------------
+API_NODE = "P.MONTT_______220"
+QUARTER = pd.Timedelta(minutes=15)
+FALL_SECOND_PASS = pd.date_range("2026-04-05 03:00", periods=4, freq="15min", tz="UTC")
+
+
+def _api_records(
+    start: str, end: str, omit_utc: Sequence[pd.Timestamp] = (), version: str = "REAL-DEF"
+) -> List[Dict[str, Any]]:
+    """Registros con el esquema real para los días locales ``[start, end]``; CMg = 0, 1, 2..."""
+    first = pd.Timestamp(start).tz_localize(TZ_LOCAL, nonexistent="shift_forward").tz_convert("UTC")
+    last = (pd.Timestamp(end) + pd.Timedelta(days=1)).tz_localize(TZ_LOCAL).tz_convert("UTC")
+    omitted = set(omit_utc)
+    out: List[Dict[str, Any]] = []
+    for i, ts in enumerate(pd.date_range(first, last, freq="15min", inclusive="left")):
+        if ts in omitted:
+            continue
+        local = ts.tz_convert(TZ_LOCAL)
+        out.append(
+            {
+                "barra_transf": API_NODE,
+                "id_info": None,
+                "barra_info": None,
+                "cmg_usd_mwh_": float(i),
+                "cmg_clp_kwh_": i * 0.9,
+                "fecha": f"{local:%Y-%m-%d}",
+                "hra": local.hour,
+                "min": local.minute,
+                "fecha_hora": f"{local:%Y-%m-%d %H}:00",
+                "fecha_minuto": f"{local:%Y-%m-%d %H:%M}",
+                "version": version,
+            }
+        )
+    return out
+
+
+def _quarter_df(n: int = 96, start: str = "2025-07-01 04:00") -> pd.DataFrame:
+    idx = pd.date_range(start, periods=n, freq="15min", tz="UTC")
+    return assemble_canonical_df(idx, API_NODE, np.arange(n, dtype=float), "R", False)
+
+
+def test_api_records_basic_mapping_with_null_info_fields() -> None:
+    df, audit = api_records_to_canonical_df(_api_records("2026-06-10", "2026-06-11"))
+    validate_canonical_df(df, expected_freq="15min")
+    assert len(df) == 192
+    assert df.index[0] == pd.Timestamp("2026-06-10 04:00", tz="UTC")
+    assert (df["node"] == API_NODE).all()
+    np.testing.assert_array_equal(df["cmg_usd_mwh"].to_numpy(), np.arange(192.0))
+    np.testing.assert_allclose(df["cmg_clp_kwh"].to_numpy(), np.arange(192) * 0.9)
+    assert (df["version"] == "REAL-DEF").all() and (df["cmg_status"] == "R").all()
+    assert audit["n_imputed_intervals"] == 0 and audit["dst_days"] == []
+
+
+@pytest.mark.parametrize(
+    "version, status", [("REAL-DEF", "R"), ("REAL-PRE", "P"), ("EN LINEA", "E"), ("OTRA", "UNKNOWN")]
+)
+def test_api_version_maps_to_status(version: str, status: str) -> None:
+    df, _ = api_records_to_canonical_df(_api_records("2026-06-10", "2026-06-10", version=version))
+    assert set(df["cmg_status"]) == {status} and set(df["version"]) == {version}
+
+
+@pytest.mark.parametrize("grouped_by_pass", [True, False])
+def test_api_fall_transition_with_both_passes(grouped_by_pass: bool) -> None:
+    records = _api_records("2026-04-04", "2026-04-05")
+    if not grouped_by_pass:  # 23:00, 23:00, 23:15, 23:15, ...
+        records.sort(key=lambda r: r["fecha_hora"])
+    df, audit = api_records_to_canonical_df(records)
+    assert len(df) == 100 + 96
+    np.testing.assert_array_equal(df["cmg_usd_mwh"].to_numpy(), np.arange(196.0))
+    assert df.index[df["is_dst_repeated_hour"]].equals(FALL_SECOND_PASS.rename("timestamp_utc"))
+    assert not df["is_imputed"].any()
+    assert audit["dst_repeated_hour"][0]["resolution"] == "both_passes"
+    assert audit["dst_days"][0]["api_rows"] == 100 and audit["dst_days"][0]["rows_hra_23"] == 8
+
+
+@pytest.mark.parametrize("end", ["2026-04-04", "2026-04-05"])  # también si el rango termina ese día
+def test_api_fall_transition_with_omitted_hour(end: str) -> None:
+    records = _api_records("2026-04-04", end, omit_utc=list(FALL_SECOND_PASS))
+    with pytest.raises(DataGapError, match="hora repetida") as info:
+        api_records_to_canonical_df(records)
+    assert info.value.audit["dst_missing"][0]["n_intervals"] == 4
+    assert not info.value.audit["dst_missing"][0]["imputed"]
+
+    df, audit = api_records_to_canonical_df(records, dst_missing_policy="ffill")
+    validate_canonical_df(df, expected_freq="15min")
+    assert df.index[df["is_imputed"]].equals(FALL_SECOND_PASS.rename("timestamp_utc"))
+    imputed = df.loc[FALL_SECOND_PASS]
+    assert (imputed["cmg_usd_mwh"] == df["cmg_usd_mwh"].loc[FALL_SECOND_PASS[0] - QUARTER]).all()
+    assert imputed["is_dst_repeated_hour"].all()
+    assert set(imputed["version"]) == {"IMPUTED"} and set(imputed["cmg_status"]) == {"UNKNOWN"}
+    assert audit["n_imputed_intervals"] == 4 and audit["gaps"] == []
+    assert audit["dst_repeated_hour"][0]["resolution"] == "single_pass_assumed_first"
+    row = audit["dst_days"][0]
+    assert (row["expected_rows"], row["api_rows"], row["difference"]) == (100, 96, -4)
+
+
+def test_api_partial_repeated_hour_is_rejected() -> None:
+    records = _api_records("2026-04-04", "2026-04-04", omit_utc=[FALL_SECOND_PASS[2]])
+    with pytest.raises(ValueError, match="incompleta"):
+        api_records_to_canonical_df(records, dst_missing_policy="ffill")
+
+
+def test_api_spring_transition_and_nonexistent_hour() -> None:
+    records = _api_records("2026-09-05", "2026-09-07")
+    df, audit = api_records_to_canonical_df(records)
+    assert len(df) == 96 + 92 + 96
+    assert not df["is_dst_repeated_hour"].any()
+    assert audit["dst_days"][0]["expected_rows"] == audit["dst_days"][0]["api_rows"] == 92
+    ghost = {**records[96], "hra": 0, "fecha_hora": "2026-09-06 00:00", "fecha_minuto": "2026-09-06 00:00"}
+    with pytest.raises(ValueError, match="inexistente"):
+        api_records_to_canonical_df([*records, ghost])
+    assert audit_dst_rows([*records, ghost])[0]["rows_hra_0"] == 1
+
+
+def test_api_ordinary_gap_needs_explicit_permission() -> None:
+    gap = pd.date_range("2026-06-10 12:00", periods=6, freq="15min", tz="UTC")
+    records = _api_records("2026-06-10", "2026-06-10", omit_utc=list(gap))
+    with pytest.raises(DataGapError, match="fuera de DST") as info:
+        api_records_to_canonical_df(records, dst_missing_policy="ffill")
+    assert info.value.audit["gaps"][0]["n_hours"] == 1.5
+    with pytest.raises(DataGapError):
+        api_records_to_canonical_df(records, max_gap_impute_hours=1.0)
+    df, audit = api_records_to_canonical_df(records, max_gap_impute_hours=1.5)
+    assert df["is_imputed"].sum() == 6 and audit["gaps"][0]["imputed"]
+
+
+def test_api_null_price_counts_as_gap() -> None:
+    records = _api_records("2026-06-10", "2026-06-10")
+    records[10]["cmg_usd_mwh_"] = None
+    with pytest.raises(DataGapError) as info:
+        api_records_to_canonical_df(records)
+    assert info.value.audit["n_null_cmg"] == 1
+
+
+def test_api_duplicates_identical_dropped_conflicting_rejected() -> None:
+    records = _api_records("2026-06-10", "2026-06-10")
+    df, audit = api_records_to_canonical_df([*records, dict(records[5])])
+    assert len(df) == 96 and audit["n_exact_duplicates_dropped"] == 1
+    with pytest.raises(ValueError, match="contradictorios"):
+        api_records_to_canonical_df([*records, {**records[5], "cmg_usd_mwh_": 999.0}])
+
+
+def test_api_rejects_malformed_records() -> None:
+    records = _api_records("2026-06-10", "2026-06-10")
+    with pytest.raises(ValueError, match="No hay registros"):
+        api_records_to_canonical_df([])
+    with pytest.raises(ValueError, match="Faltan llaves"):
+        api_records_to_canonical_df([{"fecha": "2026-06-10"}])
+    with pytest.raises(ValueError, match="única barra"):
+        api_records_to_canonical_df(records, "CRUCERO_______220")
+    with pytest.raises(ValueError, match="única barra"):
+        api_records_to_canonical_df([*records, {**records[0], "barra_transf": "OTRA"}])
+    for field, bad in (("hra", 24), ("min", 5)):
+        with pytest.raises(ValueError, match="Se esperaba"):
+            api_records_to_canonical_df([{**records[0], field: bad}])
+    with pytest.raises(ValueError, match="fecha_hora"):
+        api_records_to_canonical_df([{**records[0], "fecha_hora": "2026-06-10 07:00"}])
+
+
+def test_api_real_timestamp_fields() -> None:
+    """``fecha_hora`` viene truncada a la hora; ``fecha_minuto`` lleva los minutos."""
+    records = _api_records("2026-04-01", "2026-04-01")
+    assert [r["fecha_hora"] for r in records[:4]] == ["2026-04-01 00:00"] * 4
+    assert [r["fecha_minuto"][-5:] for r in records[:4]] == ["00:00", "00:15", "00:30", "00:45"]
+    df, _ = api_records_to_canonical_df(records)
+    assert len(df) == 96
+
+
+@pytest.mark.parametrize("missing", [None, "absent"])
+def test_api_fecha_minuto_is_optional(missing: Optional[str]) -> None:
+    records = _api_records("2026-06-10", "2026-06-10")
+    for record in records:
+        if missing is None:
+            record["fecha_minuto"] = None
+        else:
+            del record["fecha_minuto"]
+    df, _ = api_records_to_canonical_df(records)
+    assert len(df) == 96
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("fecha_hora", "2026-06-10 00:15"),  # con minutos: ya no es el formato de la API
+        ("fecha_hora", "2026-06-10 01:00"),
+        ("fecha_hora", "sin formato"),
+        ("fecha_minuto", "2026-06-10 00:00"),
+        ("fecha_minuto", "2026-06-11 00:15"),
+        ("fecha_minuto", "sin formato"),
+    ],
+)
+def test_api_rejects_inconsistent_stamps(field: str, value: str) -> None:
+    records = _api_records("2026-06-10", "2026-06-10")
+    records[1][field] = value  # intervalo 00:15
+    with pytest.raises(ValueError, match=f"1 registros con '{field}'"):
+        api_records_to_canonical_df(records)
+
+
+def test_dst_transition_days() -> None:
+    days = dst_transition_days(pd.Timestamp("2024-07-15"), pd.Timestamp("2026-12-20"))
+    assert {d.isoformat(): h for d, h in days.items()} == {
+        "2024-09-08": 23,
+        "2025-04-05": 25,
+        "2025-09-07": 23,
+        "2026-04-04": 25,
+        "2026-09-06": 23,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Esquema y vista causal en 15 minutos
+# ---------------------------------------------------------------------------
+def test_validate_checks_requested_frequency() -> None:
+    quarter, hourly = _quarter_df(), _make_df()
+    validate_canonical_df(quarter, expected_freq="15min")
+    with pytest.raises(SchemaValidationError, match="Salto distinto de 1h"):
+        validate_canonical_df(quarter)
+    with pytest.raises(SchemaValidationError, match="Salto distinto de 15min"):
+        validate_canonical_df(hourly, expected_freq="15min")
+    with pytest.raises(SchemaValidationError, match="Salto"):
+        validate_canonical_df(quarter.drop(quarter.index[7]), expected_freq="15min")
+    with pytest.raises(SchemaValidationError, match="alineado"):
+        validate_canonical_df(_quarter_df(start="2025-07-01 04:05"), expected_freq="15min")
+    with pytest.raises(ValueError, match="Frecuencia"):
+        validate_canonical_df(quarter, expected_freq="5min")  # type: ignore[arg-type]
+
+
+def test_validate_optional_columns() -> None:
+    df = _quarter_df()
+    df["version"], df["cmg_clp_kwh"] = "REAL-DEF", 1.0
+    df.iloc[0, df.columns.get_loc("cmg_clp_kwh")] = np.nan
+    validate_canonical_df(df, expected_freq="15min")
+    with pytest.raises(SchemaValidationError, match="cmg_clp_kwh"):
+        validate_canonical_df(df.assign(cmg_clp_kwh=np.inf), expected_freq="15min")
+    with pytest.raises(SchemaValidationError, match="version"):
+        validate_canonical_df(df.assign(version=1), expected_freq="15min")
+
+
+def test_causal_view_15min_has_no_look_ahead() -> None:
+    df = _quarter_df(400)
+    view = CausalPriceView(df, freq="15min")
+    for k in (1, 2, 3, 4, 5, 137, 399):
+        t = df.index[k]
+        hist = view.history_until(t)
+        assert len(hist) == k and hist.index.max() == t - QUARTER
+        tampered = df.copy()
+        tampered.loc[tampered.index >= t, "cmg_usd_mwh"] = 1e9
+        pd.testing.assert_series_equal(hist, CausalPriceView(tampered, freq="15min").history_until(t))
+    # Entre cuartos, el intervalo en curso todavía no se conoce.
+    t = df.index[8]
+    assert view.history_until(t + pd.Timedelta(minutes=14)).index.max() == t - QUARTER
+    assert view.history_until(t + QUARTER).index.max() == t
+    window = view.history_window(df.index[100], 2)
+    assert len(window) == 8 and window.index.max() == df.index[99]
+
+
+def test_causal_view_requires_matching_frequency() -> None:
+    with pytest.raises(SchemaValidationError):
+        CausalPriceView(_quarter_df())
+    with pytest.raises(SchemaValidationError):
+        CausalPriceView(_make_df()["cmg_usd_mwh"], freq="15min")
+
+
+# ---------------------------------------------------------------------------
+# Remuestreo 15 min -> 1 h
+# ---------------------------------------------------------------------------
+def test_resample_averages_and_propagates_imputation() -> None:
+    records = _api_records("2026-04-04", "2026-04-05", omit_utc=list(FALL_SECOND_PASS))
+    df, _ = api_records_to_canonical_df(records, dst_missing_policy="ffill")
+    hourly = resample_15min_to_hourly(df)
+    validate_canonical_df(hourly)
+    assert len(hourly) == 25 + 24
+    assert hourly["cmg_usd_mwh"].iloc[0] == 1.5  # (0+1+2+3)/4, etiqueta = inicio de la hora
+    assert hourly.index[0] == df.index[0]
+    assert hourly.index[hourly["is_imputed"]].tolist() == [FALL_SECOND_PASS[0]]
+    assert hourly["is_dst_repeated_hour"].sum() == 1
+    assert hourly["cmg_usd_mwh"].mean() == pytest.approx(df["cmg_usd_mwh"].mean())
+
+
+@pytest.mark.parametrize("quarter", [0, 1, 2, 3])
+def test_resample_one_imputed_quarter_flags_only_its_hour(quarter: int) -> None:
+    df = _quarter_df(12)
+    df["version"] = "REAL-DEF"
+    row = 4 + quarter
+    df.iloc[row, df.columns.get_loc("is_imputed")] = True
+    df.iloc[row, df.columns.get_loc("cmg_status")] = "UNKNOWN"
+    df.iloc[row, df.columns.get_loc("version")] = "IMPUTED"
+    hourly = resample_15min_to_hourly(df)
+    assert hourly["is_imputed"].tolist() == [False, True, False]
+    assert hourly["cmg_status"].tolist() == ["R", "UNKNOWN", "R"]
+    assert hourly["version"].tolist() == ["REAL-DEF", "MIXED", "REAL-DEF"]
+
+
+def test_resample_partial_hours_and_invalid_input() -> None:
+    df = _quarter_df(16).iloc[1:-1]
+    with pytest.raises(ValueError, match="parciales"):
+        resample_15min_to_hourly(df)
+    hourly = resample_15min_to_hourly(df, incomplete_edges="drop")
+    assert hourly["cmg_usd_mwh"].tolist() == [5.5, 9.5]
+    with pytest.raises(SchemaValidationError):
+        resample_15min_to_hourly(df.drop(df.index[5]))
+    with pytest.raises(SchemaValidationError):
+        resample_15min_to_hourly(_make_df())
+
+
+def test_parquet_roundtrip_15min_preserves_optional_columns(tmp_path: Path) -> None:
+    df, _ = api_records_to_canonical_df(_api_records("2026-04-04", "2026-04-05"))
+    path = save_processed_parquet(df, tmp_path / "q.parquet", expected_freq="15min")
+    loaded = load_processed_parquet(path, expected_freq="15min")
+    assert loaded.index.equals(df.index) and loaded.index.freq == pd.tseries.frequencies.to_offset("15min")
+    for col in ("cmg_usd_mwh", "cmg_clp_kwh", "version", "cmg_status", "is_dst_repeated_hour"):
+        assert loaded[col].tolist() == df[col].tolist()
+    with pytest.raises(SchemaValidationError):
+        load_processed_parquet(path)
+
+
+def test_diagnostics_15min_matches_hourly_on_flat_quarters() -> None:
+    hourly = _profile_df(20)
+    idx = pd.date_range(hourly.index[0], periods=4 * len(hourly), freq="15min")
+    quarter = assemble_canonical_df(idx, NODE, np.repeat(hourly["cmg_usd_mwh"].to_numpy(), 4), "R")
+    s15, s1 = compute_market_diagnostics(quarter, "15min"), compute_market_diagnostics(hourly)
+    assert s15["n_hours"] == s1["n_hours"] == 480 and s15["n_obs"] == 1920
+    for key in ("mean", "zero_fraction", "imputation_rate"):
+        assert s15[key] == pytest.approx(s1[key])
+    assert s15["intraday_spread"] == pytest.approx(s1["intraday_spread"])
+    assert s15["autocorrelation"]["lag_24"] == pytest.approx(s1["autocorrelation"]["lag_24"])
+    table = format_resolution_comparison(s15, s1)
+    assert "Curtosis" in table and "imputación" in table
+    assert "(15min)" in format_diagnostics_report(s15)

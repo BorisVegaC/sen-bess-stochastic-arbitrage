@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import random
+
 import pytest
 
 from physics.battery import BatteryBESS, BatteryConstraintError
@@ -216,8 +219,6 @@ def test_max_power_helpers(bess: BatteryBESS) -> None:
 
 
 def test_soc_never_leaves_bounds_under_random_clipped_actions() -> None:
-    import random
-
     rng = random.Random(7)
     b = BatteryBESS()
     for _ in range(2000):
@@ -288,3 +289,272 @@ def test_reset_clears_accumulators(bess: BatteryBESS) -> None:
     assert bess.equivalent_cycles == 0.0
     with pytest.raises(BatteryConstraintError):
         bess.reset(soc_mwh=39.0)
+
+
+# ---------------------------------------------------------------------------
+# Fase 2.5: tolerancias y guardas numéricas
+# ---------------------------------------------------------------------------
+NON_FINITE = [math.nan, math.inf, -math.inf]
+
+
+@pytest.mark.parametrize("mode", ["strict", "clip"])
+def test_solver_residuals_are_sanitized_to_zero(bess: BatteryBESS, mode: str) -> None:
+    res = bess.step(charge_mw=5.0, discharge_mw=-1e-12, mode=mode)  # type: ignore[arg-type]
+    assert res.discharge_mw == 0.0
+    assert res.energy_discharged_ac_mwh == 0.0
+    assert not res.clipped
+    res = bess.step(charge_mw=-1e-9, discharge_mw=5.0, mode=mode)  # type: ignore[arg-type]
+    assert res.charge_mw == 0.0
+    assert res.energy_charged_ac_mwh == 0.0
+
+
+def test_negative_power_beyond_tolerance_is_rejected(bess: BatteryBESS) -> None:
+    with pytest.raises(BatteryConstraintError, match="negativas"):
+        bess.step(charge_mw=-1e-8)
+    assert not bess.is_feasible(-1e-8, 0.0)
+    assert bess.is_feasible(-1e-12, 0.0)
+
+
+@pytest.mark.parametrize("bad", NON_FINITE)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "power_max_mw",
+        "capacity_mwh",
+        "eta_charge",
+        "eta_discharge",
+        "soc_min_frac",
+        "soc_max_frac",
+        "degradation_cost_usd_per_mwh",
+        "initial_soc_frac",
+        "discharge_power_max_mw",
+        "self_discharge_per_h",
+        "aux_load_mw",
+        "ramp_rate_mw_per_h",
+    ],
+)
+def test_constructor_rejects_non_finite(name: str, bad: float) -> None:
+    with pytest.raises(ValueError, match=f"{name} debe ser finito"):
+        BatteryBESS(**{name: bad})
+
+
+@pytest.mark.parametrize("bad", NON_FINITE)
+@pytest.mark.parametrize("mode", ["strict", "clip"])
+@pytest.mark.parametrize("name", ["charge_mw", "discharge_mw", "dt_h", "soc_floor_mwh"])
+def test_step_rejects_non_finite(bess: BatteryBESS, name: str, mode: str, bad: float) -> None:
+    with pytest.raises(BatteryConstraintError, match="finito"):
+        bess.step(**{name: bad, "mode": mode})  # type: ignore[arg-type]
+    _assert_state_untouched(bess, 20.0)
+
+
+@pytest.mark.parametrize("bad", NON_FINITE)
+def test_reset_and_check_constraints_reject_non_finite(bess: BatteryBESS, bad: float) -> None:
+    with pytest.raises(BatteryConstraintError, match="finito"):
+        bess.reset(soc_mwh=bad)
+    assert bess.soc_mwh == 20.0
+    assert not bess.is_feasible(bad, 0.0)
+    assert not bess.is_feasible(0.0, 0.0, soc_mwh=bad)
+
+
+def test_reset_clamps_float_drift_at_bounds(bess: BatteryBESS) -> None:
+    bess.reset(soc_mwh=bess.soc_max_mwh + 5e-10)
+    assert bess.soc_mwh == bess.soc_max_mwh
+    bess.reset(soc_mwh=bess.soc_min_mwh - 5e-10)
+    assert bess.soc_mwh == bess.soc_min_mwh
+    with pytest.raises(BatteryConstraintError):
+        bess.reset(soc_mwh=bess.soc_max_mwh + 1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Contabilidad DC, pérdidas y ciclos nominales
+# ---------------------------------------------------------------------------
+def test_dc_accounting_and_conversion_losses(bess: BatteryBESS) -> None:
+    r1 = bess.step(charge_mw=10.0)
+    r2 = bess.step(discharge_mw=9.5)
+    assert r1.energy_charged_dc_mwh == pytest.approx(9.5)
+    assert r1.conversion_losses_mwh == pytest.approx(0.5)
+    assert r2.conversion_losses_mwh == pytest.approx(0.5)
+    assert bess.energy_charged_dc_mwh == pytest.approx(9.5)
+    assert bess.conversion_losses_mwh == pytest.approx(1.0)
+
+
+def test_nominal_vs_usable_cycles(bess: BatteryBESS) -> None:
+    bess.step(discharge_mw=9.5)  # 10 MWh DC
+    assert bess.equivalent_cycles_nominal == pytest.approx(10.0 / 40.0)
+    assert bess.equivalent_cycles == pytest.approx(10.0 / 34.0)
+    bess.reset()
+    assert bess.equivalent_cycles_nominal == 0.0
+    assert bess.conversion_losses_mwh == 0.0
+    assert bess.energy_charged_dc_mwh == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Hooks VPP: potencia asimétrica, autodescarga y auxiliares
+# ---------------------------------------------------------------------------
+def test_hooks_default_to_previous_behaviour(bess: BatteryBESS) -> None:
+    assert bess.discharge_power_max_mw == bess.power_max_mw
+    assert bess.self_discharge_per_h == 0.0
+    assert bess.aux_load_mw == 0.0
+    assert bess.ramp_rate_mw_per_h is None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"discharge_power_max_mw": 0.0},
+        {"self_discharge_per_h": -0.01},
+        {"self_discharge_per_h": 1.0},
+        {"aux_load_mw": -0.1},
+        {"ramp_rate_mw_per_h": 0.0},
+    ],
+)
+def test_hooks_reject_invalid_values(kwargs: dict) -> None:
+    with pytest.raises(ValueError):
+        BatteryBESS(**kwargs)
+
+
+def test_asymmetric_discharge_power() -> None:
+    b = BatteryBESS(power_max_mw=10.0, discharge_power_max_mw=6.0)
+    b.step(charge_mw=10.0)
+    with pytest.raises(BatteryConstraintError, match="potencia máxima 6"):
+        b.step(discharge_mw=7.0)
+    assert b.max_discharge_power() == pytest.approx(6.0)
+    assert b.step(discharge_mw=9.0, mode="clip").discharge_mw == pytest.approx(6.0)
+
+
+def test_self_discharge_and_aux_exact_dynamics() -> None:
+    b = BatteryBESS(self_discharge_per_h=0.01, aux_load_mw=0.2)
+    res = b.step(charge_mw=4.0, dt_h=0.5)
+    expected = 20.0 * (1 - 0.01 * 0.5) + 0.95 * 4.0 * 0.5 - 0.2 * 0.5
+    assert res.soc_next_mwh == pytest.approx(expected, abs=1e-12)
+    res = b.step(discharge_mw=3.0, dt_h=1.0)
+    expected = expected * 0.99 - (3.0 / 0.95 + 0.2)
+    assert res.soc_next_mwh == pytest.approx(expected, abs=1e-12)
+
+
+def test_idle_at_soc_min_with_aux_load() -> None:
+    """El límite duro no se viola ni se crea energía: strict rechaza, clip carga lo justo."""
+    b = BatteryBESS(initial_soc_frac=0.10, aux_load_mw=0.19)
+    with pytest.raises(BatteryConstraintError, match="bajo el mínimo"):
+        b.step()
+    res = b.step(discharge_mw=5.0, mode="clip")
+    assert res.clipped
+    assert res.discharge_mw == 0.0
+    assert res.charge_mw == pytest.approx(0.19 / 0.95)
+    assert b.soc_mwh == pytest.approx(b.soc_min_mwh)
+
+
+def test_max_charge_covers_parasitic_losses_at_soc_max() -> None:
+    b = BatteryBESS(initial_soc_frac=0.95, aux_load_mw=0.19)
+    assert b.max_charge_power() == pytest.approx(0.2)
+    b.step(charge_mw=0.2)
+    assert b.soc_mwh == pytest.approx(b.soc_max_mwh)
+
+
+def test_dt_incompatible_with_self_discharge() -> None:
+    b = BatteryBESS(self_discharge_per_h=0.5)
+    with pytest.raises(BatteryConstraintError, match="self_discharge_per_h"):
+        b.step(dt_h=3.0, mode="clip")
+
+
+# ---------------------------------------------------------------------------
+# Rampa
+# ---------------------------------------------------------------------------
+def test_ramp_strict_uses_last_net_power_and_resets() -> None:
+    b = BatteryBESS(ramp_rate_mw_per_h=4.0)
+    with pytest.raises(BatteryConstraintError, match="Rampa"):
+        b.step(discharge_mw=5.0)
+    b.step(discharge_mw=4.0)
+    assert b.last_net_power_mw == 4.0
+    with pytest.raises(BatteryConstraintError, match="Rampa"):
+        b.step(charge_mw=1.0)  # de +4 a -1: delta 5
+    b.step()
+    b.step(charge_mw=4.0)
+    assert b.last_net_power_mw == -4.0
+    b.reset()
+    assert b.last_net_power_mw == 0.0
+
+
+def test_ramp_scales_with_dt_and_clips() -> None:
+    b = BatteryBESS(ramp_rate_mw_per_h=8.0)
+    res = b.step(discharge_mw=10.0, dt_h=0.25, mode="clip")
+    assert res.discharge_mw == pytest.approx(2.0)
+    assert res.clipped
+    res = b.step(charge_mw=10.0, dt_h=0.5, mode="clip")  # 2 -> -2
+    assert res.charge_mw == pytest.approx(2.0)
+    assert res.net_power_mw == pytest.approx(-2.0)
+
+
+def test_ramp_incompatible_with_soc_raises_and_keeps_state() -> None:
+    b = BatteryBESS(initial_soc_frac=16.0 / 40.0, ramp_rate_mw_per_h=5.0)
+    b.step(discharge_mw=5.0)
+    b.step(discharge_mw=5.5)
+    soc, cost = b.soc_mwh, b.cumulative_degradation_cost_usd
+    b_low = b.max_discharge_power()
+    assert b_low < 5.5  # queda poca energía, pero la rampa aún permite frenar
+    b.ramp_rate_mw_per_h = 1.0
+    with pytest.raises(BatteryConstraintError, match="Sin potencia factible"):
+        b.step(mode="clip")
+    assert b.soc_mwh == soc
+    assert b.cumulative_degradation_cost_usd == cost
+    assert b.last_net_power_mw == 5.5
+
+
+# ---------------------------------------------------------------------------
+# Reserva dinámica (soc_floor_mwh)
+# ---------------------------------------------------------------------------
+def test_soc_floor_limits_discharge(bess: BatteryBESS) -> None:
+    assert bess.max_discharge_power(soc_floor_mwh=15.0) == pytest.approx(5.0 * 0.95)
+    with pytest.raises(BatteryConstraintError, match="reserva"):
+        bess.step(discharge_mw=6.0, soc_floor_mwh=15.0)
+    assert not bess.is_feasible(0.0, 6.0, soc_floor_mwh=15.0)
+    res = bess.step(discharge_mw=6.0, soc_floor_mwh=15.0, mode="clip")
+    assert res.clipped
+    assert res.soc_next_mwh == pytest.approx(15.0)
+
+
+def test_soc_floor_above_current_soc_allows_idle_and_charge(bess: BatteryBESS) -> None:
+    assert bess.max_discharge_power(soc_floor_mwh=30.0) == 0.0
+    bess.step(soc_floor_mwh=30.0)
+    bess.step(charge_mw=2.0, soc_floor_mwh=30.0)
+    with pytest.raises(BatteryConstraintError, match="reserva"):
+        bess.step(discharge_mw=0.5, soc_floor_mwh=30.0)
+    res = bess.step(discharge_mw=5.0, soc_floor_mwh=30.0, mode="clip")
+    assert res.net_power_mw == 0.0  # no fuerza carga para recuperar la reserva
+
+
+def test_soc_floor_never_relaxes_soc_min_and_rejects_above_max(bess: BatteryBESS) -> None:
+    assert bess.max_discharge_power(soc_mwh=5.0, soc_floor_mwh=0.0) == pytest.approx(0.95)
+    with pytest.raises(BatteryConstraintError, match="soc_floor_mwh"):
+        bess.step(soc_floor_mwh=39.0)
+    assert bess.check_constraints(0.0, 0.0, soc_floor_mwh=39.0)
+
+
+# ---------------------------------------------------------------------------
+# Propiedad global: límites y balance con todos los hooks activos
+# ---------------------------------------------------------------------------
+def test_invariants_with_all_hooks_random_walk() -> None:
+    rng = random.Random(11)
+    b = BatteryBESS(
+        discharge_power_max_mw=7.0,
+        self_discharge_per_h=0.002,
+        aux_load_mw=0.05,
+        ramp_rate_mw_per_h=60.0,
+    )
+    for _ in range(3000):
+        dt = rng.choice([0.25, 0.5, 1.0])
+        power = rng.uniform(0.0, 15.0)
+        floor = rng.choice([None, 10.0, 25.0])
+        prev_net = b.last_net_power_mw
+        if rng.random() < 0.5:
+            res = b.step(charge_mw=power, dt_h=dt, mode="clip", soc_floor_mwh=floor)
+        else:
+            res = b.step(discharge_mw=power, dt_h=dt, mode="clip", soc_floor_mwh=floor)
+        assert b.soc_min_mwh <= b.soc_mwh <= b.soc_max_mwh
+        assert res.charge_mw <= 10.0 and res.discharge_mw <= 7.0
+        assert abs(res.net_power_mw - prev_net) <= 60.0 * dt + 1e-9
+        if floor is not None and res.discharge_mw > 1e-9:
+            assert res.soc_next_mwh >= floor - 1e-9
+    assert b.energy_charged_ac_mwh - b.energy_discharged_ac_mwh == pytest.approx(
+        (b.soc_mwh - 20.0) + b.conversion_losses_mwh
+    )

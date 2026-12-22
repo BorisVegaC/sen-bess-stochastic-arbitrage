@@ -10,3 +10,5 @@ data/processed/*
 !data/processed/.gitkeep
 
 .venv/
+
+.env

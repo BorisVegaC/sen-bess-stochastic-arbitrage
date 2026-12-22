@@ -1,13 +1,15 @@
-"""Esquema canónico de series horarias de CMg y vista causal sin look-ahead.
+"""Esquema canónico de series de CMg (1 h o 15 min) y vista causal sin look-ahead.
 
 Esquema (índice + columnas)
 ---------------------------
 * Índice ``timestamp_utc``: ``DatetimeIndex`` UTC, estrictamente creciente,
-  único y con saltos exactos de 1 h. Cada etiqueta es el **inicio** del
-  intervalo horario ``[t, t+1h)``.
+  único y con saltos exactos de 1 h (o 15 min). Cada etiqueta es el
+  **inicio** del intervalo ``[t, t+paso)``.
 * ``timestamp_local`` (tz ``America/Santiago``), ``node`` (str),
   ``cmg_usd_mwh`` (float64), ``cmg_status`` (``E``/``P``/``R``/``UNKNOWN``),
   ``is_dst_repeated_hour``, ``is_post_jul2024_regime``, ``is_imputed`` (bool).
+* Opcionales, validadas solo si existen: ``cmg_clp_kwh`` (float64, admite NaN)
+  y ``version`` (str, etiqueta original de la fuente).
 
 ``is_post_jul2024_regime`` se evalúa sobre la **fecha local de Chile**
 (``>= 2024-07-15``).
@@ -16,7 +18,7 @@ Esquema (índice + columnas)
 from __future__ import annotations
 
 import datetime as dt
-from typing import Final, Sequence, Tuple, Union
+from typing import Dict, Final, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -24,6 +26,8 @@ import pandas as pd
 TZ_LOCAL: Final[str] = "America/Santiago"
 INDEX_NAME: Final[str] = "timestamp_utc"
 HOUR: Final[pd.Timedelta] = pd.Timedelta(hours=1)
+Freq = Literal["15min", "1h"]
+FREQ_STEPS: Final[Dict[str, pd.Timedelta]] = {"15min": pd.Timedelta(minutes=15), "1h": HOUR}
 REGIME_CHANGE_LOCAL_DATE: Final[pd.Timestamp] = pd.Timestamp("2024-07-15")
 CMG_STATUS_VALUES: Final[Tuple[str, ...]] = ("E", "P", "R", "UNKNOWN")
 CMG_COLUMN: Final[str] = "cmg_usd_mwh"
@@ -37,6 +41,9 @@ REQUIRED_COLUMNS: Final[Tuple[str, ...]] = (
     "is_post_jul2024_regime",
     "is_imputed",
 )
+CLP_COLUMN: Final[str] = "cmg_clp_kwh"
+VERSION_COLUMN: Final[str] = "version"
+OPTIONAL_COLUMNS: Final[Tuple[str, ...]] = (CLP_COLUMN, VERSION_COLUMN)
 _BOOL_COLUMNS: Final[Tuple[str, ...]] = (
     "is_dst_repeated_hour",
     "is_post_jul2024_regime",
@@ -46,6 +53,38 @@ _BOOL_COLUMNS: Final[Tuple[str, ...]] = (
 
 class SchemaValidationError(ValueError):
     """La serie no cumple el esquema canónico."""
+
+
+# ---------------------------------------------------------------------------
+# Frecuencia y calendario local
+# ---------------------------------------------------------------------------
+def freq_step(freq: str) -> pd.Timedelta:
+    """Paso temporal de ``"15min"`` o ``"1h"``."""
+    if freq not in FREQ_STEPS:
+        raise ValueError(f"Frecuencia no soportada: {freq!r}; use {tuple(FREQ_STEPS)}.")
+    return FREQ_STEPS[freq]
+
+
+def local_day_start_utc(day: Union[dt.date, pd.Timestamp]) -> pd.Timestamp:
+    """Primer instante (UTC) del día local (maneja 00:00 inexistente)."""
+    midnight = pd.Timestamp(day).normalize()
+    return midnight.tz_localize(TZ_LOCAL, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
+
+
+def local_day_hours(day: Union[dt.date, pd.Timestamp]) -> int:
+    """Horas del día local: 23 (inicio de DST), 24 o 25 (fin de DST)."""
+    start = pd.Timestamp(day).normalize()
+    delta = local_day_start_utc(start + pd.Timedelta(days=1)) - local_day_start_utc(start)
+    return int(delta / HOUR)
+
+
+def dst_transition_days(
+    start: Union[dt.date, pd.Timestamp], end: Union[dt.date, pd.Timestamp]
+) -> Dict[dt.date, int]:
+    """Días locales de 23 o 25 horas en ``[start, end]`` y su duración."""
+    days = pd.date_range(pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize(), freq="D")
+    lengths = {day.date(): local_day_hours(day) for day in days}
+    return {day: hours for day, hours in lengths.items() if hours != 24}
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +132,7 @@ def assemble_canonical_df(
     cmg: Union[Sequence[float], np.ndarray, pd.Series],
     status: Union[str, Sequence[object], pd.Series] = "UNKNOWN",
     is_imputed: Union[bool, Sequence[bool], np.ndarray] = False,
+    optional: Optional[Mapping[str, Union[Sequence[object], np.ndarray]]] = None,
 ) -> pd.DataFrame:
     """Construye un DataFrame con el esquema canónico y flags derivados.
 
@@ -105,6 +145,7 @@ def assemble_canonical_df(
         cmg: Valores de CMg [USD/MWh].
         status: Sigla de estado (escalar o por fila).
         is_imputed: Flag de imputación (escalar o por fila).
+        optional: Columnas de ``OPTIONAL_COLUMNS`` a preservar.
 
     Returns:
         DataFrame indexado por ``timestamp_utc``.
@@ -118,7 +159,7 @@ def assemble_canonical_df(
     index = index_utc.rename(INDEX_NAME)
     status_arr = normalize_status([status] * n if isinstance(status, str) else status)
     imputed_arr = np.broadcast_to(np.asarray(is_imputed, dtype=bool), (n,)).copy()
-    return pd.DataFrame(
+    out = pd.DataFrame(
         {
             "timestamp_local": index.tz_convert(TZ_LOCAL),
             "node": [str(node)] * n,
@@ -130,21 +171,30 @@ def assemble_canonical_df(
         },
         index=index,
     )
+    for name, values in (optional or {}).items():
+        if name not in OPTIONAL_COLUMNS:
+            raise SchemaValidationError(f"Columna opcional no reconocida: {name!r}.")
+        out[name] = np.asarray(values, dtype=np.float64 if name == CLP_COLUMN else object)
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Validación
 # ---------------------------------------------------------------------------
-def validate_index_utc(index: pd.Index, require_continuous: bool = True) -> None:
+def validate_index_utc(
+    index: pd.Index, require_continuous: bool = True, expected_freq: Freq = "1h"
+) -> None:
     """Valida un índice temporal UTC único y estrictamente creciente.
 
     Args:
         index: Índice a validar.
-        require_continuous: Si True exige saltos exactos de 1 h.
+        require_continuous: Si True exige saltos exactos de ``expected_freq``.
+        expected_freq: ``"1h"`` o ``"15min"``.
 
     Raises:
         SchemaValidationError: Ante cualquier violación.
     """
+    step = freq_step(expected_freq)
     if not isinstance(index, pd.DatetimeIndex):
         raise SchemaValidationError(f"El índice debe ser DatetimeIndex, no {type(index).__name__}.")
     if index.tz is None or not _is_utc(index.tz):
@@ -164,13 +214,17 @@ def validate_index_utc(index: pd.Index, require_continuous: bool = True) -> None
         raise SchemaValidationError("El índice UTC no es estrictamente creciente.")
     if require_continuous and len(index) > 1:
         deltas = index[1:] - index[:-1]
-        bad = np.flatnonzero(np.asarray(deltas != HOUR))
+        bad = np.flatnonzero(np.asarray(deltas != step))
         if bad.size:
             pos = int(bad[0])
             raise SchemaValidationError(
-                f"Salto distinto de 1h en {index[pos]} -> {index[pos + 1]} "
+                f"Salto distinto de {expected_freq} en {index[pos]} -> {index[pos + 1]} "
                 f"({deltas[pos]}); {bad.size} discontinuidades en total."
             )
+
+
+    if expected_freq == "15min" and not bool((index == index.floor("15min")).all()):
+        raise SchemaValidationError("El índice de 15min no está alineado a cuartos de hora.")
 
 
 def _require_strings(series: pd.Series, name: str) -> None:
@@ -178,11 +232,11 @@ def _require_strings(series: pd.Series, name: str) -> None:
         raise SchemaValidationError(f"La columna '{name}' debe contener solo str.")
 
 
-def validate_canonical_df(df: pd.DataFrame) -> None:
+def validate_canonical_df(df: pd.DataFrame, expected_freq: Freq = "1h") -> None:
     """Valida estrictamente el esquema canónico de una serie procesada.
 
-    Verifica: índice UTC único, creciente y continuo (1 h); columnas
-    obligatorias y tipos; ausencia de NaN/inf en CMg; estados válidos; un
+    Verifica: índice UTC único, creciente y continuo (``expected_freq``);
+    columnas obligatorias, opcionales presentes y tipos; ausencia de NaN/inf en CMg; estados válidos; un
     único nodo; coherencia de ``timestamp_local`` y de los flags derivados.
 
     Raises:
@@ -193,7 +247,7 @@ def validate_canonical_df(df: pd.DataFrame) -> None:
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise SchemaValidationError(f"Faltan columnas obligatorias: {missing}.")
-    validate_index_utc(df.index, require_continuous=True)
+    validate_index_utc(df.index, require_continuous=True, expected_freq=expected_freq)
 
     local = df["timestamp_local"]
     if not isinstance(local.dtype, pd.DatetimeTZDtype) or str(local.dtype.tz) != TZ_LOCAL:
@@ -227,33 +281,50 @@ def validate_canonical_df(df: pd.DataFrame) -> None:
         raise SchemaValidationError("'is_post_jul2024_regime' es incoherente con la fecha local.")
 
 
+    if CLP_COLUMN in df.columns:
+        clp = df[CLP_COLUMN]
+        if clp.dtype != np.float64 or np.isinf(clp.to_numpy(dtype=np.float64)).any():
+            raise SchemaValidationError(f"'{CLP_COLUMN}' debe ser float64 sin infinitos.")
+    if VERSION_COLUMN in df.columns:
+        _require_strings(df[VERSION_COLUMN], VERSION_COLUMN)
+
+
 # ---------------------------------------------------------------------------
 # Vista causal
 # ---------------------------------------------------------------------------
 class CausalPriceView:
     """Vista de solo lectura que impide estructuralmente el look-ahead.
 
-    Una decisión tomada al inicio de la hora ``t`` solo puede conocer
-    observaciones con ``index <= t - 1h`` (la hora ``t-1`` termina en ``t``).
+    Una decisión tomada en ``t`` solo puede conocer observaciones con
+    ``index <= t - freq`` (el intervalo previo termina en ``t``): 1 h por
+    defecto, 15 min con ``freq="15min"``.
     La vista guarda una copia inmutable de los datos y solo expone
     ``history_until`` / ``history_window``; ningún método devuelve
     observaciones con ``index >= t``.
 
     Args:
-        prices: DataFrame canónico (se usa ``column``) o Serie horaria UTC.
+        prices: DataFrame canónico (se usa ``column``) o Serie UTC.
         column: Columna de precios cuando ``prices`` es DataFrame.
+        freq: Resolución de la serie; debe coincidir con los datos.
 
     Raises:
         SchemaValidationError: Si los datos no cumplen el esquema.
     """
 
-    def __init__(self, prices: Union[pd.DataFrame, pd.Series], column: str = CMG_COLUMN) -> None:
+    def __init__(
+        self,
+        prices: Union[pd.DataFrame, pd.Series],
+        column: str = CMG_COLUMN,
+        freq: Freq = "1h",
+    ) -> None:
+        self._step: pd.Timedelta = freq_step(freq)
+        self._freq: Freq = freq
         if isinstance(prices, pd.DataFrame):
-            validate_canonical_df(prices)
+            validate_canonical_df(prices, expected_freq=freq)
             series = prices[column]
         else:
             series = prices
-            validate_index_utc(series.index, require_continuous=True)
+            validate_index_utc(series.index, require_continuous=True, expected_freq=freq)
         values = np.array(series.to_numpy(dtype=np.float64), copy=True)
         if np.isnan(values).any():
             raise SchemaValidationError("La serie de precios contiene NaN.")
@@ -270,23 +341,23 @@ class CausalPriceView:
         return ts.tz_convert("UTC")
 
     def history_until(self, t: pd.Timestamp) -> pd.Series:
-        """Observaciones con ``index <= t - 1h`` (copia independiente).
+        """Observaciones con ``index <= t - freq`` (copia independiente).
 
         Args:
-            t: Instante de decisión tz-aware (inicio de la hora ``t``).
+            t: Instante de decisión tz-aware.
 
         Returns:
             Serie con el historial conocido en ``t``; vacía si no hay datos.
         """
-        cutoff = self._as_utc(t) - HOUR
+        cutoff = self._as_utc(t) - self._step
         k = int(self._index.searchsorted(cutoff, side="right"))
         return pd.Series(self._values[:k].copy(), index=self._index[:k], name=self._name)
 
     def history_window(self, t: pd.Timestamp, n_hours: int) -> pd.Series:
-        """Últimas ``n_hours`` observaciones conocidas en ``t`` (``<= t - 1h``)."""
+        """Observaciones de las últimas ``n_hours`` horas conocidas en ``t``."""
         if n_hours <= 0:
             raise ValueError("n_hours debe ser > 0.")
-        return self.history_until(t).iloc[-n_hours:]
+        return self.history_until(t).iloc[-n_hours * int(HOUR / self._step) :]
 
     @property
     def earliest_timestamp(self) -> pd.Timestamp:
@@ -294,4 +365,4 @@ class CausalPriceView:
         return self._index[0]
 
     def __repr__(self) -> str:
-        return f"CausalPriceView(name={self._name!r}, start={self._index[0]})"
+        return f"CausalPriceView(name={self._name!r}, freq={self._freq!r}, start={self._index[0]})"
