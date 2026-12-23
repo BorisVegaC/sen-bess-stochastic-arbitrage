@@ -9,6 +9,9 @@ Dos convenciones horarias distintas
   Al inicio del DST la API rellena la hora inexistente con filas fantasma en
   cero: se descartan solo si ``cmg_usd_mwh_`` y ``cmg_clp_kwh_`` son
   exactamente 0; cualquier otro valor aborta la conversión.
+  Un hueco se mide como tramo UTC contiguo y se imputa con la última fila
+  observada (USD y CLP juntos). Si no la hay, o si el tramo supera el máximo
+  permitido, la conversión aborta: nunca se imputa hacia atrás.
 * **TSV del portal** (``load_cen_tsv``): ``hora`` = 1..25, **fin** de intervalo.
 
 Convención del TSV
@@ -37,7 +40,9 @@ forecasting ni backtest.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
+import math
 import re
 import unicodedata
 from pathlib import Path
@@ -46,6 +51,7 @@ from typing import Any, Dict, Final, List, Literal, Mapping, Optional, Sequence,
 import numpy as np
 import pandas as pd
 
+from data.atomic_io import Writer, write_files_atomically
 from data.schema import (
     CLP_COLUMN,
     CMG_COLUMN,
@@ -68,6 +74,7 @@ from data.schema import (
 _LOG = logging.getLogger(__name__)
 
 PathLike = Union[str, Path]
+LocalDay = Union[dt.date, pd.Timestamp]
 DuplicatePolicy = Literal["raise", "first", "last", "mean"]
 ImputeMethod = Literal["ffill", "linear"]
 LargeGapPolicy = Literal["raise", "report"]
@@ -659,20 +666,20 @@ def audit_dst_rows(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]
         filas fantasma descartables (``phantom_rows_dropped``).
     """
     counts: Dict[str, Dict[int, int]] = {}
-    phantoms: Dict[str, int] = {}
     for record in records:
-        if _is_phantom_record(record):
-            key = str(record["fecha"])
-            phantoms[key] = phantoms.get(key, 0) + 1
         hours = counts.setdefault(str(record["fecha"]), {})
         hour = int(record["hra"])
         hours[hour] = hours.get(hour, 0) + 1
     if not counts:
         return []
+    transitions = dst_transition_days(pd.Timestamp(min(counts)), pd.Timestamp(max(counts)))
+    phantoms = {day.isoformat(): 0 for day, n_hours in transitions.items() if n_hours == 23}
+    for record in records:
+        key = str(record["fecha"])
+        if key in phantoms and _is_phantom_record(record):
+            phantoms[key] += 1
     out: List[Dict[str, Any]] = []
-    for day, n_hours in dst_transition_days(
-        pd.Timestamp(min(counts)), pd.Timestamp(max(counts))
-    ).items():
+    for day, n_hours in transitions.items():
         by_hour = counts.get(day.isoformat(), {})
         n_rows = sum(by_hour.values())
         out.append(
@@ -726,11 +733,12 @@ def _resolve_passes(frame: pd.DataFrame, ambiguous: np.ndarray) -> Tuple[np.ndar
                 "(se esperaban 8, o 4 si la API omite una pasada); no se puede asignar."
             )
         both = int(counts.iloc[0]) == 2
+        identical = bool(group.groupby("wall")["cmg"].nunique(dropna=False).eq(1).all())
         summary.append(
             {
                 "date": str(day.date()),
                 "resolution": "both_passes" if both else "single_pass_assumed_first",
-                "passes_identical": bool(group.groupby("wall")["cmg"].nunique().eq(1).all()) if both else None,
+                "passes_identical": identical if both else None,
             }
         )
     return first_pass, summary
@@ -755,21 +763,63 @@ def _mask_runs(mask: np.ndarray, index: pd.DatetimeIndex) -> List[Tuple[int, int
     ]
 
 
+def _coverage_grid(
+    index: pd.DatetimeIndex,
+    passes: Sequence[Mapping[str, Any]],
+    expected_start: Optional[LocalDay],
+    expected_end: Optional[LocalDay],
+) -> pd.DatetimeIndex:
+    """Grilla UTC de 15 min que la serie debe cubrir.
+
+    Con fechas esperadas abarca esos días locales completos. Sin inicio, parte
+    al comienzo del primer día con registros (la API se consulta por días
+    enteros). Sin término, llega al último registro, aunque su precio sea nulo.
+
+    Raises:
+        ValueError: Rango invertido o registros fuera de él.
+    """
+    first_day = index[0].tz_convert(TZ_LOCAL).date() if expected_start is None else expected_start
+    first = local_day_start_utc(first_day)
+    if expected_end is None:
+        last = index[-1]
+        for info in passes:
+            if info["resolution"] != "both_passes":  # la hora omitida debe quedar en la grilla
+                next_day = pd.Timestamp(info["date"]) + pd.Timedelta(days=1)
+                last = max(last, local_day_start_utc(next_day) - QUARTER)
+    else:
+        last = local_day_start_utc(pd.Timestamp(expected_end) + pd.Timedelta(days=1)) - QUARTER
+    if first > last:
+        raise ValueError(f"Rango esperado vacío: {first} a {last} (UTC).")
+    outside = index[(index < first) | (index > last)]
+    if len(outside):
+        raise ValueError(
+            f"{len(outside)} registros fuera del rango esperado ({first} a {last} UTC), p.ej. {outside[0]}."
+        )
+    return pd.date_range(first, last, freq="15min", name=INDEX_NAME)
+
+
 def api_records_to_canonical_df(
     records: Sequence[Mapping[str, Any]],
     node: Optional[str] = None,
     *,
     dst_missing_policy: DstMissingPolicy = "raise",
     max_gap_impute_hours: float = 0.0,
+    expected_start: Optional[LocalDay] = None,
+    expected_end: Optional[LocalDay] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Convierte registros JSON de la API v4 al esquema canónico de 15 min.
 
     Hora repetida de otoño: con 8 registros, la primera aparición de cada
     minuto es la primera pasada. La API v4 entrega solo 4 (verificado con el
-    4-abr-2026: 96 filas de 100) sin indicar cuál pasada; se **supone** que la recibida es la primera y la segunda queda como
-    hueco DST, sujeto a ``dst_missing_policy``. Otros huecos solo se imputan si
-    duran ``<= max_gap_impute_hours`` (0 = nunca). Toda imputación es ffill
-    (causal), marca ``is_imputed`` y usa ``version="IMPUTED"``.
+    4-abr-2026: 96 filas de 100) sin indicar cuál pasada; se **supone** que la
+    recibida es la primera y la segunda queda como hueco DST, sujeto a
+    ``dst_missing_policy``.
+
+    Otros huecos solo se imputan si duran ``<= max_gap_impute_hours`` (0 =
+    nunca). Cuenta el tramo contiguo completo, incluidos los cuartos de la hora
+    repetida que toque. Toda imputación es ffill (causal), copia USD y CLP de la
+    última fila observada, marca ``is_imputed`` y usa ``version="IMPUTED"``. Un
+    hueco al inicio no tiene de dónde imputarse y siempre aborta.
 
     Inicio de DST: las filas en la hora local inexistente con USD y CLP
     exactamente en cero se descartan (``n_phantom_dropped``).
@@ -779,18 +829,23 @@ def api_records_to_canonical_df(
         node: ``barra_transf`` esperada; ``None`` exige que sea única.
         dst_missing_policy: ``raise`` (defecto) o ``ffill``.
         max_gap_impute_hours: Máximo hueco no DST imputable [h].
+        expected_start: Primer día local que debe quedar cubierto completo;
+            ``None`` = el primer día con registros.
+        expected_end: Último día local (inclusive); ``None`` = hasta el último
+            registro.
 
     Returns:
         Tupla ``(df_15min, auditoría)``.
 
     Raises:
         DataGapError: Huecos no imputables (lleva ``audit``).
-        ValueError: Registros inválidos, contradictorios u horas inexistentes.
+        ValueError: Registros inválidos, contradictorios, fuera del rango
+            esperado o en horas inexistentes.
     """
     if dst_missing_policy not in ("raise", "ffill"):
         raise ValueError("dst_missing_policy debe ser 'raise' o 'ffill'.")
-    if not max_gap_impute_hours >= 0.0:
-        raise ValueError("max_gap_impute_hours debe ser >= 0.")
+    if not (math.isfinite(max_gap_impute_hours) and max_gap_impute_hours >= 0.0):
+        raise ValueError("max_gap_impute_hours debe ser finito y >= 0.")
     frame = _api_frame(records)
     nodes = sorted(frame["node"].unique())
     if len(nodes) != 1 or (node is not None and nodes[0] != node):
@@ -826,22 +881,18 @@ def api_records_to_canonical_df(
         _LOG.warning("Registros fuera de orden cronológico: la asignación de pasadas DST es menos confiable.")
 
     utc = pd.DatetimeIndex(frame["wall"]).tz_localize(TZ_LOCAL, ambiguous=first_pass).tz_convert("UTC")
-    observed = frame.set_index(utc).sort_index()
-    n_null = int(observed["cmg"].isna().sum())
-    observed = observed[observed["cmg"].notna()]
-    if observed.empty:
+    received = frame.set_index(utc).sort_index()
+    n_null = int(received["cmg"].isna().sum())
+    if n_null == len(received):
         raise ValueError("Ningún registro de la API trae CMg.")
 
-    last = observed.index[-1]
-    for info in passes:
-        if info["resolution"] != "both_passes":  # la hora omitida debe quedar en la grilla
-            last = max(last, local_day_start_utc(pd.Timestamp(info["date"]) + pd.Timedelta(days=1)) - QUARTER)
-    grid = pd.date_range(observed.index[0], last, freq="15min", name=INDEX_NAME)
-    full = observed.reindex(grid)
+    grid = _coverage_grid(pd.DatetimeIndex(received.index), passes, expected_start, expected_end)
+    full = received.reindex(grid)
     is_missing = full["cmg"].isna().to_numpy()
     repeated = compute_dst_repeated_flag(grid)
+    runs = _mask_runs(is_missing, grid)
     dst_runs = _mask_runs(is_missing & repeated, grid)
-    other_runs = _mask_runs(is_missing & ~repeated, grid)
+    gap_runs = [run for run in runs if not repeated[run[0] : run[1]].all()]
 
     audit: Dict[str, Any] = {
         "node": nodes[0],
@@ -855,43 +906,58 @@ def api_records_to_canonical_df(
         "n_imputed_intervals": 0,
         "dst_missing_policy": dst_missing_policy,
         "max_gap_impute_hours": float(max_gap_impute_hours),
-        "versions": {str(k): int(v) for k, v in observed["version"].value_counts().items()},
+        "versions": {str(k): int(v) for k, v in full.loc[~is_missing, "version"].value_counts().items()},
         "coverage_start_utc": grid[0].isoformat(),
         "coverage_end_utc": grid[-1].isoformat(),
         "dst_days": audit_dst_rows(records),
         "dst_repeated_hour": passes,
         "dst_missing": [info for _, _, info in dst_runs],
-        "gaps": [info for _, _, info in other_runs],
+        "gaps": [info for _, _, info in gap_runs],
     }
-    blocked = [i for _, _, i in other_runs if i["n_hours"] > max_gap_impute_hours]
-    if blocked:
-        shown = [(g["start"], g["n_hours"]) for g in blocked[:5]]
+    if is_missing[0]:
+        head = runs[0][2]
         raise DataGapError(
-            f"{len(blocked)} huecos fuera de DST de más de {max_gap_impute_hours:g} h "
-            f"(inicio UTC, horas): {shown}.",
+            f"Hueco al inicio de la serie: faltan {head['n_intervals']} cuartos ({head['n_hours']:g} h) desde "
+            f"{grid[0].tz_convert(TZ_LOCAL):%Y-%m-%d %H:%M} (hora local) y no hay observación previa para ffill; "
+            "imputar hacia atrás sería look-ahead.",
             audit,
         )
+    blocked = [run for run in gap_runs if run[2]["n_hours"] > max_gap_impute_hours]
+    if blocked:
+        shown = [(info["start"], info["n_hours"]) for _, _, info in blocked[:5]]
+        message = (
+            f"{len(blocked)} hueco(s) fuera de DST superan max_gap={max_gap_impute_hours:g} h "
+            f"(inicio UTC, horas contiguas): {shown}."
+        )
+        if blocked[-1][1] == len(grid):
+            message += (
+                " El último llega al final del rango: la última observación es "
+                f"{grid[blocked[-1][0] - 1].tz_convert(TZ_LOCAL):%Y-%m-%d %H:%M} (hora local)."
+            )
+        raise DataGapError(message, audit)
     if dst_runs and dst_missing_policy == "raise":
         raise DataGapError(
             f"La API omite la hora repetida de otoño: {[i['start'] for _, _, i in dst_runs]} (UTC). "
             "Use dst_missing_policy='ffill' para imputarla de forma causal y marcada.",
             audit,
         )
-    for _, _, info in (*dst_runs, *other_runs):
+    for _, _, info in (*dst_runs, *runs):
         info["imputed"] = True
+    for _, _, info in runs:
         _LOG.warning("Hueco imputado (ffill): %s a %s UTC.", info["start"], info["end"])
     audit["n_imputed_intervals"] = int(is_missing.sum())
 
     version = full["version"].to_numpy(dtype=object).copy()
     version[is_missing] = IMPUTED_VERSION
-    clp = np.where(is_missing, full["clp"].where(~is_missing).ffill(), full["clp"])
+    # Fila de origen de cada cuarto: la propia o, si falta, la última observada (siempre pasada).
+    source = np.maximum.accumulate(np.where(is_missing, 0, np.arange(len(grid))))
     out = assemble_canonical_df(
         grid,
         nodes[0],
-        full["cmg"].ffill().to_numpy(),
+        full["cmg"].to_numpy()[source],
         [API_VERSION_TO_STATUS.get(str(v).upper(), "UNKNOWN") for v in version],
         is_missing,
-        {CLP_COLUMN: clp, VERSION_COLUMN: version},
+        {CLP_COLUMN: full["clp"].to_numpy()[source], VERSION_COLUMN: version},
     )
     validate_canonical_df(out, expected_freq="15min")
     return out, audit
@@ -954,18 +1020,27 @@ def resample_15min_to_hourly(
 # ---------------------------------------------------------------------------
 # Persistencia
 # ---------------------------------------------------------------------------
+def parquet_writer(df: pd.DataFrame, expected_freq: Freq = "1h") -> Writer:
+    """Valida el esquema canónico y devuelve la función que escribe ``df`` en Parquet.
+
+    Raises:
+        SchemaValidationError: Si ``df`` no cumple el esquema.
+    """
+    validate_canonical_df(df, expected_freq=expected_freq)
+    return lambda path: df.to_parquet(path, engine="pyarrow", index=True)
+
+
 def save_processed_parquet(
     df: pd.DataFrame, output_path: PathLike, expected_freq: Freq = "1h"
 ) -> Path:
-    """Valida el esquema canónico y guarda el DataFrame en Parquet.
+    """Valida el esquema canónico y guarda el DataFrame en Parquet de forma atómica.
 
     Raises:
         SchemaValidationError: Si ``df`` no cumple el esquema (no escribe).
+        OSError: Falla de escritura; un archivo previo queda intacto.
     """
-    validate_canonical_df(df, expected_freq=expected_freq)
     path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(path, engine="pyarrow", index=True)
+    write_files_atomically({path: parquet_writer(df, expected_freq)})
     return path
 
 

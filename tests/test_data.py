@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -26,8 +28,8 @@ from data.diagnostics import (
     autocorrelation,
     compute_market_diagnostics,
     format_diagnostics_report,
-    fx_implicit_quality,
     format_resolution_comparison,
+    fx_implicit_quality,
     intraday_spreads,
 )
 from data.schema import (
@@ -1066,3 +1068,160 @@ def test_fx_implicit_without_clp_column_and_report() -> None:
     assert "2025-07-01 -> 2025-07-02: 1064.00 -> 940.00" in format_diagnostics_report(stats)
     with pytest.raises(ValueError):
         fx_implicit_quality(_quarter_df(), threshold=0.0)
+
+
+@pytest.mark.parametrize("usd, clp", [(0.0, 0.0), (0.0, 45.0), (50.0, np.nan), (50.0, 0.0)])
+def test_fx_implicit_survives_zero_or_missing_values_and_reports_the_day(usd: float, clp: float) -> None:
+    df = _fx_df([950.0, 950.0, 950.0])
+    df.iloc[96:192, df.columns.get_loc("cmg_usd_mwh")] = usd
+    df.iloc[96:192, df.columns.get_loc("cmg_clp_kwh")] = clp
+    with np.errstate(all="raise"):  # cualquier división por cero sería un error
+        result = fx_implicit_quality(df)
+    assert result is not None and result["n_days"] == 2 and result["jumps"] == []
+    assert result["days_without_fx"] == ["2025-07-02"]
+    json.dumps(result, allow_nan=False)
+    report = format_diagnostics_report(compute_market_diagnostics(df, expected_freq="15min"))
+    assert "1 días sin FX calculable" in report
+
+
+def test_fx_implicit_when_usd_is_always_zero_or_api_omits_clp() -> None:
+    df = _fx_df([950.0, 950.0]).assign(cmg_usd_mwh=0.0)
+    records = _api_records("2026-06-10", "2026-06-11")
+    for record in records:
+        del record["cmg_clp_kwh_"]
+    for series in (df, api_records_to_canonical_df(records)[0]):
+        with np.errstate(all="raise"):
+            result = fx_implicit_quality(series)
+        assert result is not None and result["n_days"] == 0 and result["jumps"] == []
+        assert len(result["days_without_fx"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Cobertura exacta, hora repetida y causalidad de la imputación
+# ---------------------------------------------------------------------------
+def _shift(day: str, days: int) -> str:
+    return (pd.Timestamp(day) + pd.Timedelta(days=days)).date().isoformat()
+
+
+@pytest.mark.parametrize("omitted", [False, True])
+@pytest.mark.parametrize("day", ["2025-04-05", "2026-04-04"])
+def test_api_fall_day_keeps_its_100_quarters_in_place(day: str, omitted: bool) -> None:
+    """Los 4 cuartos repetidos no se colapsan, no se duplican ni desplazan a los siguientes."""
+    next_midnight = pd.Timestamp(_shift(day, 1)).tz_localize(TZ_LOCAL).tz_convert("UTC")
+    repeated = pd.date_range(next_midnight - HOUR, periods=4, freq="15min", name="timestamp_utc")
+    records = _api_records(_shift(day, -1), _shift(day, 1), omit_utc=list(repeated) if omitted else [])
+    df, audit = api_records_to_canonical_df(records, dst_missing_policy="ffill")
+
+    first = pd.Timestamp(_shift(day, -1)).tz_localize(TZ_LOCAL).tz_convert("UTC")
+    assert df.index.equals(pd.date_range(first, periods=96 + 100 + 96, freq="15min"))
+    fall = df[df["timestamp_local"].dt.strftime("%Y-%m-%d") == day]
+    assert len(fall) == 100 and fall.index.is_unique
+    hour_23 = fall[fall["timestamp_local"].dt.hour == 23]
+    assert hour_23["is_dst_repeated_hour"].tolist() == [False] * 4 + [True] * 4
+    assert df.index[df["is_dst_repeated_hour"]].equals(repeated)
+
+    expected = np.arange(292.0)  # el generador numera los cuartos UTC, omitidos incluidos
+    if omitted:
+        expected[192:196] = 191.0
+    np.testing.assert_array_equal(df["cmg_usd_mwh"].to_numpy(), expected)
+    assert df.index[df["is_imputed"]].equals(repeated if omitted else repeated[:0])
+    assert audit["n_imputed_intervals"] == (4 if omitted else 0)
+
+
+@pytest.mark.parametrize("as_null", [True, False])
+@pytest.mark.parametrize("expected_start", [None, dt.date(2026, 6, 10)])
+def test_api_gap_at_start_aborts_even_if_shorter_than_max_gap(
+    as_null: bool, expected_start: Optional[dt.date]
+) -> None:
+    head = pd.date_range("2026-06-10 04:00", periods=2, freq="15min", tz="UTC")
+    records = _api_records("2026-06-10", "2026-06-10", omit_utc=[] if as_null else list(head))
+    if as_null:
+        for record in records[:2]:
+            record["cmg_usd_mwh_"] = None
+    with pytest.raises(DataGapError, match="inicio de la serie: faltan 2 cuartos") as info:
+        api_records_to_canonical_df(records, max_gap_impute_hours=1.5, expected_start=expected_start)
+    gap = info.value.audit["gaps"][0]
+    assert (gap["start"], gap["n_intervals"], gap["imputed"]) == (head[0].isoformat(), 2, False)
+    assert info.value.audit["n_imputed_intervals"] == 0
+
+
+def test_api_missing_first_day_is_a_gap_at_start() -> None:
+    records = _api_records("2026-06-11", "2026-06-12")
+    assert len(api_records_to_canonical_df(records)[0]) == 192
+    with pytest.raises(DataGapError, match="faltan 96 cuartos .24 h. desde 2026-06-10 00:00"):
+        api_records_to_canonical_df(records, max_gap_impute_hours=1.5, expected_start=dt.date(2026, 6, 10))
+
+
+def test_api_expected_end_turns_a_missing_tail_into_a_gap() -> None:
+    end = dt.date(2026, 6, 10)
+    tail = pd.date_range("2026-06-11 02:30", periods=6, freq="15min", tz="UTC")  # 22:30..23:45 local
+    records = _api_records("2026-06-10", "2026-06-10", omit_utc=list(tail))
+    assert len(api_records_to_canonical_df(records)[0]) == 90  # sin fin esperado no hay cómo saberlo
+    df, _ = api_records_to_canonical_df(records, max_gap_impute_hours=1.5, expected_end=end)
+    assert len(df) == 96 and df.index[df["is_imputed"]].equals(tail.rename("timestamp_utc"))
+    with pytest.raises(DataGapError, match="última observación es 2026-06-10 22:15"):
+        api_records_to_canonical_df(records, max_gap_impute_hours=1.25, expected_end=end)
+
+
+def test_api_records_outside_expected_range_are_rejected() -> None:
+    records = _api_records("2026-06-10", "2026-06-12")
+    for bounds in ({"expected_end": dt.date(2026, 6, 11)}, {"expected_start": dt.date(2026, 6, 11)}):
+        with pytest.raises(ValueError, match="96 registros fuera del rango"):
+            api_records_to_canonical_df(records, **bounds)
+
+
+def test_api_gap_touching_the_repeated_hour_is_measured_as_one() -> None:
+    """6 cuartos más los 4 de la hora repetida son 2.5 h seguidas de ffill, no 1.5 h y 1 h."""
+    block = pd.date_range("2026-04-05 01:30", periods=10, freq="15min", tz="UTC")
+    records = _api_records("2026-04-04", "2026-04-05", omit_utc=list(block))
+    with pytest.raises(DataGapError, match="fuera de DST superan max_gap=1.5 h") as info:
+        api_records_to_canonical_df(records, dst_missing_policy="ffill", max_gap_impute_hours=1.5)
+    assert [gap["n_hours"] for gap in info.value.audit["gaps"]] == [2.5]
+    df, _ = api_records_to_canonical_df(records, dst_missing_policy="ffill", max_gap_impute_hours=2.5)
+    assert df.index[df["is_imputed"]].equals(block.rename("timestamp_utc"))
+    with pytest.raises(DataGapError, match="hora repetida"):  # la política DST sigue aplicando
+        api_records_to_canonical_df(records, dst_missing_policy="raise", max_gap_impute_hours=2.5)
+
+
+def test_api_imputation_is_causal_and_copies_one_single_row() -> None:
+    gap = pd.date_range("2026-06-10 12:00", periods=6, freq="15min", tz="UTC")
+    records = _api_records("2026-06-10", "2026-06-10", omit_utc=list(gap))
+    tampered = [dict(r) for r in records]
+    for record in tampered[32:]:  # todo lo posterior al hueco
+        record.update(cmg_usd_mwh_=1e6, cmg_clp_kwh_=1e6)
+    columns = ["cmg_usd_mwh", "cmg_clp_kwh"]
+    original, altered = (api_records_to_canonical_df(r, max_gap_impute_hours=1.5)[0] for r in (records, tampered))
+    pd.testing.assert_frame_equal(original.loc[gap, columns], altered.loc[gap, columns])
+    assert (original.loc[gap, columns] == original.loc[gap[0] - QUARTER, columns]).all(axis=None)
+
+    records[31]["cmg_clp_kwh_"] = None  # si la fila de origen no trae CLP, no se toma de otra más antigua
+    df, _ = api_records_to_canonical_df(records, max_gap_impute_hours=1.5)
+    assert (df.loc[gap, "cmg_usd_mwh"] == 31.0).all() and df.loc[gap, "cmg_clp_kwh"].isna().all()
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+def test_api_rejects_invalid_max_gap(bad: float) -> None:
+    with pytest.raises(ValueError, match="finito y >= 0"):
+        api_records_to_canonical_df(_api_records("2026-06-10", "2026-06-10"), max_gap_impute_hours=bad)
+
+
+def test_api_second_pass_without_prices_is_not_reported_as_identical() -> None:
+    records = _api_records("2026-04-04", "2026-04-04")
+    for record in records[-4:]:
+        record["cmg_usd_mwh_"] = None
+    _, audit = api_records_to_canonical_df(records, dst_missing_policy="ffill")
+    assert audit["dst_repeated_hour"][0]["passes_identical"] is False
+
+
+def test_failed_parquet_write_keeps_previous_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = save_processed_parquet(_quarter_df(), tmp_path / "q.parquet", expected_freq="15min")
+    before = path.read_bytes()
+
+    def interrupted(_: pd.DataFrame, target: Path, **__: Any) -> None:
+        Path(target).write_bytes(before[:100])
+        raise OSError("disco lleno")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", interrupted)
+    with pytest.raises(OSError, match="disco lleno"):
+        save_processed_parquet(_quarter_df(192), path, expected_freq="15min")
+    assert path.read_bytes() == before and [p.name for p in tmp_path.iterdir()] == ["q.parquet"]

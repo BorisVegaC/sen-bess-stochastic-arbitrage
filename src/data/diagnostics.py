@@ -122,14 +122,16 @@ def fx_implicit_quality(
     intervalos imputados, con ``|USD| >= 1`` y CLP distinto de cero. Cada día
     se compara con el anterior **disponible** (``prev_date``). No modifica
     precios. Marca solo cambios de nivel: un error sostenido aparece en su
-    inicio y su fin, no en cada día.
+    inicio y su fin, no en cada día. Los días sin ningún intervalo utilizable
+    no se comparan y quedan listados en ``days_without_fx``.
 
     Args:
         df: DataFrame canónico (15 min o 1 h).
         threshold: Salto relativo mínimo, estricto.
 
     Returns:
-        ``None`` si no hay columna CLP; si no, ``threshold``, ``n_days`` y ``jumps``.
+        ``None`` si no hay columna CLP; si no, ``threshold``, ``n_days`` (días
+        con FX), ``days_without_fx`` y ``jumps``.
     """
     if not threshold > 0.0:
         raise ValueError("threshold debe ser > 0.")
@@ -137,8 +139,8 @@ def fx_implicit_quality(
         return None
     usd, clp = df[CMG_COLUMN], df[CLP_COLUMN]
     valid = ~df["is_imputed"] & (usd.abs() >= FX_MIN_ABS_USD) & clp.notna() & (clp != 0.0)
-    day = df.loc[valid, "timestamp_local"].dt.strftime("%Y-%m-%d")
-    daily = (1000.0 * clp[valid] / usd[valid]).groupby(day).median()
+    day = df["timestamp_local"].dt.strftime("%Y-%m-%d")
+    daily = (1000.0 * clp[valid] / usd[valid]).groupby(day[valid]).median()
     previous = daily.shift(1)
     change = daily / previous - 1.0
     dates = list(daily.index)
@@ -152,7 +154,12 @@ def fx_implicit_quality(
         }
         for i in np.flatnonzero((change.abs() > threshold).to_numpy())
     ]
-    return {"threshold": float(threshold), "n_days": int(len(daily)), "jumps": jumps}
+    return {
+        "threshold": float(threshold),
+        "n_days": int(len(daily)),
+        "days_without_fx": sorted(set(day) - set(dates)),
+        "jumps": jumps,
+    }
 
 
 def compute_market_diagnostics(df: pd.DataFrame, expected_freq: Freq = "1h") -> Dict[str, Any]:
@@ -284,6 +291,8 @@ def format_diagnostics_report(stats: Dict[str, Any]) -> str:
             f"FX implícito       : {len(fx['jumps'])} saltos diarios > {100.0 * fx['threshold']:g}% "
             f"en {fx['n_days']} días (calidad de datos)"
         )
+        if fx["days_without_fx"]:
+            lines.append(f"  [AVISO] {len(fx['days_without_fx'])} días sin FX calculable (ver audit.json)")
         lines += [
             f"  {j['prev_date']} -> {j['date']}: {j['fx_prev']:.2f} -> {j['fx']:.2f} ({100.0 * j['change']:+.2f}%)"
             for j in fx["jumps"][:FX_REPORT_LIMIT]

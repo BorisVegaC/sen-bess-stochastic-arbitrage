@@ -23,7 +23,7 @@ from __future__ import annotations
 import datetime as dt
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Final, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Final, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -595,6 +595,7 @@ def solve_rolling_oracle(
     *,
     step_hours: int = 24,
     horizon_hours: int = 48,
+    on_window: Optional[Callable[[int, int], None]] = None,
 ) -> OracleResult:
     """Oráculo de horizonte móvil: previsión perfecta limitada a cada ventana.
 
@@ -611,6 +612,7 @@ def solve_rolling_oracle(
             final de cada ventana.
         step_hours: Horas ejecutadas por ventana.
         horizon_hours: Horas optimizadas por ventana.
+        on_window: Aviso tras cada ventana: ``(pasos ejecutados, pasos totales)``.
 
     Raises:
         ValueError: ``cyclic`` o duraciones inconsistentes.
@@ -649,6 +651,8 @@ def solve_rolling_oracle(
         segments, energy = states[-1], float(states[-1].sum())
         net = float(sol.discharge[keep - 1] - sol.charge[keep - 1])
         start += keep
+        if on_window is not None:
+            on_window(start, total)
     return _build_result(
         ctx,
         degradation,
