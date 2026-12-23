@@ -26,6 +26,7 @@ from data.diagnostics import (
     autocorrelation,
     compute_market_diagnostics,
     format_diagnostics_report,
+    fx_implicit_quality,
     format_resolution_comparison,
     intraday_spreads,
 )
@@ -955,3 +956,113 @@ def test_diagnostics_15min_matches_hourly_on_flat_quarters() -> None:
     assert "Horas cmg" not in report15 and "Horas cmg <= 1e-6" in report1
     for lag in (1, 2, 24, 48, 168):
         assert f"L{lag}h=" in report15 and f"L{lag}h=" in report1
+
+
+# ---------------------------------------------------------------------------
+# Filas fantasma de primavera, huecos cortos y FX implícito
+# ---------------------------------------------------------------------------
+SPRING_DAYS = ("2024-09-08", "2025-09-07", "2026-09-06")
+
+
+def _phantoms(day: str, usd: Any = 0.0, clp: Any = 0.0) -> List[Dict[str, Any]]:
+    """Las 4 filas que la API inventa en la hora inexistente ``00:00..00:45``."""
+    template = _api_records(day, day)[0]
+    return [
+        {
+            **template,
+            "cmg_usd_mwh_": usd,
+            "cmg_clp_kwh_": clp,
+            "hra": 0,
+            "min": minute,
+            "fecha_hora": f"{day} 00:00",
+            "fecha_minuto": f"{day} 00:{minute:02d}",
+        }
+        for minute in (0, 15, 30, 45)
+    ]
+
+
+@pytest.mark.parametrize("day", SPRING_DAYS)
+@pytest.mark.parametrize("zero", [0.0, "0", "0.0"])
+def test_api_spring_phantom_zero_rows_are_dropped(day: str, zero: Any) -> None:
+    before = (pd.Timestamp(day) - pd.Timedelta(days=1)).date().isoformat()
+    records = _api_records(before, day)
+    clean_df, clean_audit = api_records_to_canonical_df(records)
+    df, audit = api_records_to_canonical_df([*records, *_phantoms(day, zero, zero)])
+    pd.testing.assert_frame_equal(df, clean_df)
+    assert len(df) == 96 + 92 and not df["is_imputed"].any()
+    assert audit["n_phantom_dropped"] == 4 and clean_audit["n_phantom_dropped"] == 0
+    assert audit["n_exact_duplicates_dropped"] == 0 and audit["n_records"] == len(records) + 4
+    row = audit["dst_days"][0]
+    assert (row["api_rows"], row["expected_rows"], row["phantom_rows_dropped"]) == (96, 92, 4)
+
+
+@pytest.mark.parametrize(
+    "usd,clp", [(50.0, 0.0), (0.0, 45.0), (-1.0, 0.0), (1e-9, 0.0), (0.0, None), (None, 0.0)]
+)
+def test_api_nonexistent_row_with_any_nonzero_or_missing_price_aborts(usd: Any, clp: Any) -> None:
+    records = [*_api_records("2026-09-06", "2026-09-06"), *_phantoms("2026-09-06", usd, clp)]
+    with pytest.raises(ValueError, match="inexistente"):
+        api_records_to_canonical_df(records)
+    assert audit_dst_rows(records)[0]["phantom_rows_dropped"] == 0
+
+
+def test_api_zero_price_in_existing_hour_is_kept() -> None:
+    records = _api_records("2026-09-06", "2026-09-06")
+    records[0].update(cmg_usd_mwh_=0.0, cmg_clp_kwh_=0.0)
+    df, audit = api_records_to_canonical_df(records)
+    assert len(df) == 92 and df["cmg_usd_mwh"].iloc[0] == 0.0 and audit["n_phantom_dropped"] == 0
+
+
+def test_api_six_quarter_gap_is_ffilled_with_explicit_limit() -> None:
+    """Patrón del 31-oct-2026: faltan 6 cuartos seguidos (22:30..23:45) y 2 aislados."""
+    day = pd.Timestamp("2026-10-31").tz_localize(TZ_LOCAL)
+    block = pd.date_range(day + pd.Timedelta(hours=22.5), periods=6, freq="15min").tz_convert("UTC")
+    singles = [(day + pd.Timedelta(hours=h)).tz_convert("UTC") for h in (3, 9)]
+    records = _api_records("2026-10-31", "2026-11-01", omit_utc=[*block, *singles], version="REAL-PRE")
+    with pytest.raises(DataGapError):
+        api_records_to_canonical_df(records, max_gap_impute_hours=1.25)
+    df, audit = api_records_to_canonical_df(records, max_gap_impute_hours=1.5)
+    assert audit["n_imputed_intervals"] == 8 == int(df["is_imputed"].sum())
+    assert (df.loc[block, "version"] == "IMPUTED").all()
+    assert (df.loc[block, "cmg_usd_mwh"] == df.at[block[0] - QUARTER, "cmg_usd_mwh"]).all()
+
+
+def _fx_df(rates: Sequence[float]) -> pd.DataFrame:
+    """Un día local de 96 cuartos por tasa, con USD = 50."""
+    n = 96 * len(rates)
+    idx = pd.date_range("2025-07-01 04:00", periods=n, freq="15min", tz="UTC")
+    usd = np.full(n, 50.0)
+    clp = usd * np.repeat(np.asarray(rates, dtype=float), 96) / 1000.0
+    return assemble_canonical_df(idx, API_NODE, usd, "R", False, {"cmg_clp_kwh": clp})
+
+
+def test_fx_implicit_flags_only_jumps_above_threshold() -> None:
+    df = _fx_df([1064.0, 1070.0, 940.0, 950.0, 990.0])
+    before = df.copy()
+    result = fx_implicit_quality(df)
+    assert result is not None and result["n_days"] == 5
+    assert [j["date"] for j in result["jumps"]] == ["2025-07-03", "2025-07-05"]
+    first = result["jumps"][0]
+    assert first["prev_date"] == "2025-07-02"
+    assert first["change"] == pytest.approx(940.0 / 1070.0 - 1.0)
+    pd.testing.assert_frame_equal(df, before)
+
+
+def test_fx_implicit_ignores_near_zero_and_imputed_and_skips_empty_days() -> None:
+    df = _fx_df([950.0, 950.0, 950.0])
+    df.iloc[0, df.columns.get_loc("cmg_usd_mwh")] = 0.0
+    df.iloc[1, df.columns.get_loc("cmg_usd_mwh")] = 0.01
+    df.iloc[96:192, df.columns.get_loc("is_imputed")] = True
+    result = fx_implicit_quality(df)
+    assert result is not None and result["n_days"] == 2 and result["jumps"] == []
+
+
+def test_fx_implicit_without_clp_column_and_report() -> None:
+    assert fx_implicit_quality(_quarter_df()) is None
+    assert "FX implícito" not in format_diagnostics_report(
+        compute_market_diagnostics(_quarter_df(), expected_freq="15min")
+    )
+    stats = compute_market_diagnostics(_fx_df([1064.0, 940.0]), expected_freq="15min")
+    assert "2025-07-01 -> 2025-07-02: 1064.00 -> 940.00" in format_diagnostics_report(stats)
+    with pytest.raises(ValueError):
+        fx_implicit_quality(_quarter_df(), threshold=0.0)

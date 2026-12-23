@@ -5,6 +5,9 @@ Uso, desde la raíz del repo::
     python scripts/download_history.py [--nodes BARRA ...] [--start 2024-07-15]
         [--end 2026-12-20] [--chunk-days 7] [--dst-missing-policy ffill]
 
+Los huecos fuera de DST de hasta 1.5 h (6 cuartos) se imputan con ffill y
+quedan marcados; uno mayor aborta la barra (``--max-gap-hours``).
+
 Cada bloque queda en ``data/raw/api_cache/<barra>/<inicio>_<fin>.json``; si la
 ejecución se interrumpe, repetir el mismo comando continúa donde quedó.
 """
@@ -38,11 +41,13 @@ from data.diagnostics import (  # noqa: E402
     compute_market_diagnostics,
     format_diagnostics_report,
     format_resolution_comparison,
+    fx_implicit_quality,
 )
 from data.schema import TZ_LOCAL  # noqa: E402
 
 CACHE_DIR: Final[Path] = ROOT / "data" / "raw" / "api_cache"
 PROCESSED_DIR: Final[Path] = ROOT / "data" / "processed"
+DEFAULT_MAX_GAP_HOURS: Final[float] = 1.5  # 6 cuartos: máximo verificado en el histórico
 DEFAULT_NODES: Final[Sequence[str]] = ("P.MONTT_______220", "CRUCERO_______220")
 
 
@@ -57,8 +62,8 @@ def parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument(
         "--max-gap-hours",
         type=float,
-        default=0.0,
-        help="Máximo hueco fuera de DST imputable con ffill [h]; 0 = ninguno.",
+        default=DEFAULT_MAX_GAP_HOURS,
+        help="Máximo hueco fuera de DST imputable con ffill [h] (defecto %(default)s); 0 = ninguno.",
     )
     parser.add_argument(
         "--only-definitive", action="store_true", help="No completar con PRELIMINAR los días sin DEFINITIVO."
@@ -95,13 +100,14 @@ def print_dst_audit(records: Sequence[Record], df: Optional[pd.DataFrame] = None
     if not rows:
         print("  No hay cambios de hora en el rango.")
         return
-    header = f"  {'fecha':<12}{'transición':<18}{'esperadas':>10}{'API':>6}{'dif.':>6}{'hra=0':>7}{'hra=23':>8}"
+    header = f"  {'fecha':<12}{'transición':<18}{'esperadas':>10}{'API':>6}{'dif.':>6}{'hra=0':>7}{'hra=23':>8}{'fantasma_desc.':>16}"
     print(header + ("" if df is None else f"{'final':>7}{'imput.':>8}"))
     local_dates = None if df is None else df["timestamp_local"].dt.strftime("%Y-%m-%d")
     for row in rows:
         line = (
             f"  {row['date']:<12}{row['transition']:<18}{row['expected_rows']:>10}{row['api_rows']:>6}"
             f"{row['difference']:>+6}{row['rows_hra_0']:>7}{row['rows_hra_23']:>8}"
+            f"{row['phantom_rows_dropped']:>16}"
         )
         if df is not None and local_dates is not None:
             day = df[local_dates == row["date"]]
@@ -117,7 +123,8 @@ def print_coverage(df: pd.DataFrame, audit: Dict[str, Any], start: dt.date, end:
         print(f"[AVISO] No cubre todo lo solicitado ({start} a {end}); la API no entregó el resto.")
     print(f"Procedencia: {audit['versions']}")
     print(
-        f"Cuartos imputados: {audit['n_imputed_intervals']} | duplicados idénticos descartados: "
+        f"Cuartos imputados: {audit['n_imputed_intervals']} | filas fantasma descartadas: "
+        f"{audit['n_phantom_dropped']} | duplicados idénticos descartados: "
         f"{audit['n_exact_duplicates_dropped']} | registros con CMg nulo: {audit['n_null_cmg']}"
     )
     for info in audit["dst_repeated_hour"]:
@@ -185,6 +192,7 @@ def process_node(client: CenApiClient, node: str, args: argparse.Namespace) -> b
         save_processed_parquet(df_1h, stem.with_name(f"{node}_1h.parquet")),
         audit_path,
     ]
+    audit["fx_implicit"] = fx_implicit_quality(df_15m)
     audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print_dst_audit(records, df_15m)

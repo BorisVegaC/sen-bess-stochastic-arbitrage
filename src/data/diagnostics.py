@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from data.schema import (
+    CLP_COLUMN,
     CMG_COLUMN,
     HOUR,
     REGIME_CHANGE_LOCAL_DATE,
@@ -33,6 +34,9 @@ QUANTILES: Final[Dict[str, float]] = {
 }
 EVENING_HOURS: Final[Tuple[int, int]] = (18, 23)  # hora local, ambos inclusive
 SOLAR_HOURS: Final[Tuple[int, int]] = (10, 16)  # hora local, ambos inclusive
+FX_JUMP_THRESHOLD: Final[float] = 0.03
+FX_MIN_ABS_USD: Final[float] = 1.0  # bajo esto el cociente lo domina el redondeo
+FX_REPORT_LIMIT: Final[int] = 10
 
 
 def autocorrelation(x: np.ndarray, lag: int) -> float:
@@ -109,6 +113,48 @@ def _regime_stats(sub: pd.DataFrame, steps_per_hour: int) -> Dict[str, Any]:
     }
 
 
+def fx_implicit_quality(
+    df: pd.DataFrame, threshold: float = FX_JUMP_THRESHOLD
+) -> Optional[Dict[str, Any]]:
+    """Bandera de calidad: saltos diarios del tipo de cambio implícito [CLP/USD].
+
+    ``FX = 1000 * cmg_clp_kwh / cmg_usd_mwh``, mediana por fecha local, sin
+    intervalos imputados, con ``|USD| >= 1`` y CLP distinto de cero. Cada día
+    se compara con el anterior **disponible** (``prev_date``). No modifica
+    precios. Marca solo cambios de nivel: un error sostenido aparece en su
+    inicio y su fin, no en cada día.
+
+    Args:
+        df: DataFrame canónico (15 min o 1 h).
+        threshold: Salto relativo mínimo, estricto.
+
+    Returns:
+        ``None`` si no hay columna CLP; si no, ``threshold``, ``n_days`` y ``jumps``.
+    """
+    if not threshold > 0.0:
+        raise ValueError("threshold debe ser > 0.")
+    if CLP_COLUMN not in df.columns:
+        return None
+    usd, clp = df[CMG_COLUMN], df[CLP_COLUMN]
+    valid = ~df["is_imputed"] & (usd.abs() >= FX_MIN_ABS_USD) & clp.notna() & (clp != 0.0)
+    day = df.loc[valid, "timestamp_local"].dt.strftime("%Y-%m-%d")
+    daily = (1000.0 * clp[valid] / usd[valid]).groupby(day).median()
+    previous = daily.shift(1)
+    change = daily / previous - 1.0
+    dates = list(daily.index)
+    jumps = [
+        {
+            "date": str(dates[i]),
+            "prev_date": str(dates[i - 1]),
+            "fx_prev": float(previous.iloc[i]),
+            "fx": float(daily.iloc[i]),
+            "change": float(change.iloc[i]),
+        }
+        for i in np.flatnonzero((change.abs() > threshold).to_numpy())
+    ]
+    return {"threshold": float(threshold), "n_days": int(len(daily)), "jumps": jumps}
+
+
 def compute_market_diagnostics(df: pd.DataFrame, expected_freq: Freq = "1h") -> Dict[str, Any]:
     """Calcula estadísticas de microestructura de precios de un nodo.
 
@@ -120,6 +166,7 @@ def compute_market_diagnostics(df: pd.DataFrame, expected_freq: Freq = "1h") -> 
       * ``intraday_spread``: ver ``intraday_spreads``.
       * ``autocorrelation``: lags siempre en horas (serie validada continua).
       * ``n_hours`` son horas; ``n_obs`` y ``n_imputed``, observaciones.
+      * ``fx_implicit``: ver ``fx_implicit_quality`` (``None`` sin columna CLP).
       * ``regime_breakdown``: solo si hay horas pre y post ``2024-07-15``.
 
     Args:
@@ -165,6 +212,7 @@ def compute_market_diagnostics(df: pd.DataFrame, expected_freq: Freq = "1h") -> 
         "autocorrelation": {f"lag_{k}": autocorrelation(x, k * per_hour) for k in ACF_LAGS},
         "regime_cutoff": str(REGIME_CHANGE_LOCAL_DATE.date()),
         "regime_breakdown": breakdown,
+        "fx_implicit": fx_implicit_quality(df),
     }
 
 
@@ -229,6 +277,19 @@ def format_diagnostics_report(stats: Dict[str, Any]) -> str:
         )
         for label, fn in rows:
             lines.append(f"  {label:<22}{fn(breakdown['pre']):>12}{fn(breakdown['post']):>12}")
+    fx = stats.get("fx_implicit")
+    if fx is not None:
+        lines.append("-" * 64)
+        lines.append(
+            f"FX implícito       : {len(fx['jumps'])} saltos diarios > {100.0 * fx['threshold']:g}% "
+            f"en {fx['n_days']} días (calidad de datos)"
+        )
+        lines += [
+            f"  {j['prev_date']} -> {j['date']}: {j['fx_prev']:.2f} -> {j['fx']:.2f} ({100.0 * j['change']:+.2f}%)"
+            for j in fx["jumps"][:FX_REPORT_LIMIT]
+        ]
+        if len(fx["jumps"]) > FX_REPORT_LIMIT:
+            lines.append(f"  ... y {len(fx['jumps']) - FX_REPORT_LIMIT} más (ver audit.json)")
     lines.append("=" * 64)
     return "\n".join(lines)
 

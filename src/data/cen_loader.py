@@ -6,6 +6,9 @@ Dos convenciones horarias distintas
   0/15/30/45 son el **inicio** del intervalo, en reloj de pared local.
   ``fecha_hora`` viene truncada a la hora (``HH:00``) en los 4 cuartos;
   ``fecha_minuto`` es el campo que incluye los minutos.
+  Al inicio del DST la API rellena la hora inexistente con filas fantasma en
+  cero: se descartan solo si ``cmg_usd_mwh_`` y ``cmg_clp_kwh_`` son
+  exactamente 0; cualquier otro valor aborta la conversión.
 * **TSV del portal** (``load_cen_tsv``): ``hora`` = 1..25, **fin** de intervalo.
 
 Convención del TSV
@@ -627,6 +630,24 @@ def _api_frame(records: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
     )
 
 
+def _is_exact_zero(value: object) -> bool:
+    """``True`` solo si el valor está presente y es exactamente cero."""
+    try:
+        return value is not None and float(str(value)) == 0.0
+    except ValueError:
+        return False
+
+
+def _is_phantom_record(record: Mapping[str, Any]) -> bool:
+    """Fila fantasma: hora local inexistente con USD y CLP exactamente en cero."""
+    if not (_is_exact_zero(record.get("cmg_usd_mwh_")) and _is_exact_zero(record.get("cmg_clp_kwh_"))):
+        return False
+    wall = pd.Timestamp(str(record["fecha"])) + pd.Timedelta(
+        hours=int(record["hra"]), minutes=int(record.get("min", 0))
+    )
+    return bool(pd.isna(wall.tz_localize(TZ_LOCAL, ambiguous=True, nonexistent="NaT")))
+
+
 def audit_dst_rows(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Cuenta las filas crudas de la API en cada día de cambio de hora presente.
 
@@ -634,10 +655,15 @@ def audit_dst_rows(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]
     conversión posterior falle.
 
     Returns:
-        Un dict por día con filas esperadas, recibidas y conteo por ``hra``.
+        Un dict por día con filas esperadas, recibidas, conteo por ``hra`` y
+        filas fantasma descartables (``phantom_rows_dropped``).
     """
     counts: Dict[str, Dict[int, int]] = {}
+    phantoms: Dict[str, int] = {}
     for record in records:
+        if _is_phantom_record(record):
+            key = str(record["fecha"])
+            phantoms[key] = phantoms.get(key, 0) + 1
         hours = counts.setdefault(str(record["fecha"]), {})
         hour = int(record["hra"])
         hours[hour] = hours.get(hour, 0) + 1
@@ -658,6 +684,7 @@ def audit_dst_rows(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]
                 "difference": n_rows - 4 * n_hours,
                 "rows_hra_0": by_hour.get(0, 0),
                 "rows_hra_23": by_hour.get(23, 0),
+                "phantom_rows_dropped": phantoms.get(day.isoformat(), 0),
             }
         )
     return out
@@ -744,6 +771,9 @@ def api_records_to_canonical_df(
     duran ``<= max_gap_impute_hours`` (0 = nunca). Toda imputación es ffill
     (causal), marca ``is_imputed`` y usa ``version="IMPUTED"``.
 
+    Inicio de DST: las filas en la hora local inexistente con USD y CLP
+    exactamente en cero se descartan (``n_phantom_dropped``).
+
     Args:
         records: Registros de ``/costo-marginal-{real,online}/v4``.
         node: ``barra_transf`` esperada; ``None`` exige que sea única.
@@ -766,15 +796,27 @@ def api_records_to_canonical_df(
     if len(nodes) != 1 or (node is not None and nodes[0] != node):
         raise ValueError(f"Se esperaba una única barra ({node or 'cualquiera'}); hay {nodes[:5]}.")
 
+    n_raw = len(frame)
     walls = pd.DatetimeIndex(frame["wall"])
     nonexistent = np.asarray(walls.tz_localize(TZ_LOCAL, ambiguous=True, nonexistent="NaT").isna())
-    if nonexistent.any():
+    phantom = nonexistent & ((frame["cmg"] == 0.0) & (frame["clp"] == 0.0)).to_numpy()
+    offending = frame[nonexistent & ~phantom]
+    if not offending.empty:
+        row = offending.iloc[0]
         raise ValueError(
-            f"{int(nonexistent.sum())} registros en una hora local inexistente (inicio de DST), "
-            f"p.ej. {walls[nonexistent][0]}; no se reasignan ni descartan en silencio."
+            f"{len(offending)} registros en una hora local inexistente (inicio de DST) con precio "
+            f"distinto de cero o ausente, p.ej. {row['wall']} (USD={row['cmg']}, CLP={row['clp']}); "
+            "no se reasignan ni descartan."
         )
+    n_phantom = int(phantom.sum())
+    if n_phantom:
+        _LOG.info("Descartadas %d filas fantasma (USD y CLP = 0) en hora inexistente.", n_phantom)
+        frame = frame[~phantom].reset_index(drop=True)
+        walls = pd.DatetimeIndex(frame["wall"])
+    if frame.empty:
+        raise ValueError("Ningún registro de la API trae CMg.")
     ambiguous = np.asarray(walls.tz_localize(TZ_LOCAL, ambiguous="NaT", nonexistent="NaT").isna())
-    n_raw = len(frame)
+    n_valid = len(frame)
     input_sorted = bool(walls.is_monotonic_increasing)
     frame["ambiguous"] = ambiguous
     frame = _drop_exact_duplicates(frame, ambiguous)
@@ -804,7 +846,8 @@ def api_records_to_canonical_df(
     audit: Dict[str, Any] = {
         "node": nodes[0],
         "n_records": n_raw,
-        "n_exact_duplicates_dropped": n_raw - len(frame),
+        "n_exact_duplicates_dropped": n_valid - len(frame),
+        "n_phantom_dropped": n_phantom,
         "n_null_cmg": n_null,
         "input_sorted": input_sorted,
         "n_grid_intervals": len(grid),
