@@ -10,6 +10,7 @@ dependencies = [
     "openpyxl",
     "pyomo",
     "highspy",
+    "scipy",
     "requests",
     "python-dotenv",
 ]
@@ -24,3 +25,8 @@ testpaths = ["tests"]
 [tool.mypy]
 strict = true
 mypy_path = "src"
+untyped_calls_exclude = ["highspy"]
+
+[[tool.mypy.overrides]]
+module = ["pyomo.*", "scipy.*", "highspy.*"]
+ignore_missing_imports = true

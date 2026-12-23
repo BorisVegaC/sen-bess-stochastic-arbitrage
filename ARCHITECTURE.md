@@ -22,9 +22,11 @@ sen-bess-stochastic-arbitrage/
 ├── src/
 │   ├── data/           # ingesta y limpieza -> parquet
 │   ├── physics/        # BatteryBESS (dinámica de SoC, límites, degradación)
+│   ├── battery/        # rainflow ASTM E1049-85 (conteo de ciclos, sin solver)
 │   ├── forecasting/    # escenarios probabilísticos de CMg a 24 h
 │   ├── optimization/   # Oráculo MILP, baseline de percentiles, MPC estocástico
 │   └── backtest/       # simulador rolling-horizon y métricas financieras
+├── scripts/            # utilidades de línea de comandos (fetch_sample, download_history, run_oracle_benchmark)
 └── tests/              # suite pytest
 ```
 
@@ -66,7 +68,59 @@ src/backtest
 | `optimization` | escenarios (o CMg real en el oráculo), estado de `BatteryBESS` | plan de potencias; solo la primera acción se ejecuta |
 | `backtest` | serie procesada, forecaster, estrategia, batería | ledger horario y métricas (ingreso neto, ciclos, % del oráculo, Sharpe, drawdown) |
 
+## Ingesta API v4 (15 min)
+
+```
+API v4 --(bloques de 7 días)--> data/raw/api_cache/<barra>/<inicio>_<fin>.json
+   -> api_records_to_canonical_df -> data/processed/<barra>_15min.parquet
+   -> resample_15min_to_hourly    -> data/processed/<barra>_1h.parquet
+                                     data/processed/<barra>_audit.json
+```
+
+* `expected_freq` (`"1h"` por defecto, o `"15min"`) en validación, Parquet y diagnóstico;
+  `freq` en `CausalPriceView`.
+* `version` -> `cmg_status`: `REAL-DEF`=`R`, `REAL-PRE`=`P`, `EN LINEA`=`E`; imputado=`UNKNOWN`.
+* Hora repetida de otoño: si la API trae una sola pasada se supone que es la primera; la
+  segunda se imputa con ffill marcado o se rechaza. Otros huecos se rechazan salvo permiso
+  explícito (`--max-gap-hours`).
+* Un día nunca mezcla definitivo y preliminar. `--refresh-preliminary` renueva la caché
+  cuando se publica el definitivo.
+* `online-8b` conserva el nombre `valor`: su unidad y su huso horario no están confirmados.
+
+## Física del BESS
+
+`SoC[t+1] = SoC[t]·(1 - σ·dt) + η_c·P_c·dt - (P_d/η_d + P_aux)·dt`, con
+`P_net = P_d - P_c`. El MILP debe replicar esta ecuación y las mismas restricciones:
+
+* `soc_min` es límite duro; con `σ` o `P_aux` > 0 puede exigir una carga mínima.
+* `soc_floor_mwh` (reserva) limita solo la descarga; no obliga a recargar.
+* La rampa usa la última `P_net` aplicada (0 MW tras `reset`). Si es incompatible con
+  el SoC, `step` lanza error en ambos modos en vez de violar una restricción.
+
+## Oráculo y degradación
+
+```
+physics.BatteryBESS (límites, eficiencias, pérdidas) ─┐
+optimization.DegradationConfig (Phi, R, modo) ────────┼─> dispatch_problem ─> backends
+data: serie canónica 15 min o 1 h ────────────────────┘    (arreglos)       pyomo | highspy
+                                                                  │
+            battery.rainflow (ex-post) <─ auditoría y OracleResult <┘
+```
+
+* `physics` simula la batería; `battery` solo cuenta ciclos y no depende de solver.
+* `pyomo` es el backend por defecto; `highspy` arma la misma matriz de forma dispersa.
+* El costo PWL es la cuerda de una función convexa: acota por arriba a rainflow. Con
+  frontera cíclica la igualdad exige contar la serie como periódica (`periodic=True`).
+* La degradación del oráculo sale de `DegradationConfig`, no de
+  `BatteryBESS.degradation_cost_usd_per_mwh`.
+* El oráculo ve el futuro: es una cota, nunca una estrategia de backtest.
+
 ## Garantía anti look-ahead
+
+* **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
+  operación. El CMg real se publica con rezago, así que sirve para liquidar, pero no
+  puede suponerse conocido en `t-1`; el conjunto de información debe usar CMg online
+  y CMg programado (PCP/PID) según su hora de publicación.
 
 * El backtester entrega al forecaster y a la estrategia una vista truncada
   `series.loc[:t-1h]`; nunca el DataFrame completo.
@@ -81,7 +135,10 @@ src/backtest
 | Fase | Contenido | Estado |
 |---|---|---|
 | 1 | Estructura, `physics/battery.py`, `tests/test_battery.py` | **Completada** |
-| 2 | `data`: ingesta y limpieza a parquet | Pendiente |
-| 3 | `optimization`: oráculo MILP y baseline de percentiles | Pendiente |
+| 2 | `data`: `schema`, `cen_loader`, `diagnostics`, `tests/test_data.py` | **Completada** |
+| 2.5 | Hooks VPP en `physics`, `data/cen_api.py` (SIP v4), `scripts/fetch_sample.py` | **Completada** |
+| 2.6 | Resolución de 15 min, API v4 verificada, `scripts/download_history.py` | **Completada** |
+| 3 | `battery/rainflow.py`, `optimization` (degradación PWL y oráculo MILP), `scripts/run_oracle_benchmark.py` | **Completada** |
+| 3b | `optimization`: baseline de percentiles | Pendiente |
 | 4 | `forecasting` + MPC estocástico | Pendiente |
 | 5 | `backtest` y métricas financieras | Pendiente |

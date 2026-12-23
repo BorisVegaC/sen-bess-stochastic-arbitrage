@@ -132,7 +132,7 @@ def sample_optional(client: CenApiClient, today: dt.date) -> bool:
             today, limit=SAMPLE_LIMIT, sample_pages=1
         ),
         "cmg_programado_v3": lambda: client.fetch_cmg_programado_v3(
-            limit=SAMPLE_LIMIT, sample_pages=1
+            today, today, limit=SAMPLE_LIMIT, sample_pages=1
         ),
     }
     ok = True

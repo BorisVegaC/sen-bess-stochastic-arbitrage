@@ -1,1 +1,1 @@
-"""Paquete optimization (se implementa en fases posteriores)."""
+"""Optimización del despacho: degradación, oráculo MILP y estrategias."""

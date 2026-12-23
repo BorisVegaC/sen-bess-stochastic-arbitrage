@@ -692,10 +692,22 @@ class CenApiClient:
         return self._paginate(PATH_CMG_PROG_HOURLY, params, limit, sample_pages)
 
     def fetch_cmg_programado_v3(
-        self, *, limit: Optional[int] = None, sample_pages: Optional[int] = None
+        self,
+        start_date: DateLike,
+        end_date: Optional[DateLike] = None,
+        *,
+        limit: Optional[int] = None,
+        sample_pages: Optional[int] = None,
     ) -> List[Record]:
-        """CMg programado v3, sin filtros (opcional: respondía HTTP 500)."""
-        return self._paginate(PATH_CMG_PROG_V3, {}, limit, sample_pages)
+        """CMg programado v3 (opcional: con fecha respondía HTTP 500, 22-dic-2026).
+
+        ``startDate`` es obligatorio: sin él la API responde HTTP 400
+        (``startDate can't be null``). ``endDate`` solo se envía si se indica.
+        """
+        params = _date_range_params(start_date, start_date if end_date is None else end_date)
+        if end_date is None:
+            del params["endDate"]
+        return self._paginate(PATH_CMG_PROG_V3, params, limit, sample_pages)
 
     # ------------------------------------------------------------------
     # Infotécnica (sin llave)

@@ -183,6 +183,7 @@ def format_diagnostics_report(stats: Dict[str, Any]) -> str:
     """Formatea el diccionario de diagnóstico como texto sobrio para terminal."""
     q = stats["quantiles"]
     freq = stats.get("freq", "1h")
+    unit = "Horas" if freq == "1h" else "Intervalos"
     imputed_label = "Horas imputadas    " if freq == "1h" else "Cuartos imputados  "
     sp = stats["intraday_spread"]
     acf = stats["autocorrelation"]
@@ -194,8 +195,8 @@ def format_diagnostics_report(stats: Dict[str, Any]) -> str:
         f"Horas totales      : {stats['n_hours']}",
         f"{imputed_label}: {stats['n_imputed']} ({_pct(stats['imputation_rate'])})",
         "-" * 64,
-        f"Horas cmg <= 1e-6  : {_pct(stats['zero_fraction'])}   (incluye negativas)",
-        f"Horas cmg < 0      : {_pct(stats['negative_fraction'])}",
+        f"{unit + ' cmg <= 1e-6':<23}: {_pct(stats['zero_fraction'])}   (incluye negativas)",
+        f"{unit + ' cmg < 0':<23}: {_pct(stats['negative_fraction'])}",
         "-" * 64,
         f"Media / Desv.est.  : {_num(stats['mean'])} / {_num(stats['std'])} USD/MWh",
         "Cuantiles          : " + "  ".join(f"{k}={_num(v)}" for k, v in q.items()),
@@ -205,7 +206,7 @@ def format_diagnostics_report(stats: Dict[str, Any]) -> str:
         f"Spread intradiario (punta 18-23h - solar 10-16h, hora local), {sp['n_days']} días",
         f"  media / p90      : {_num(sp['mean'])} / {_num(sp['p90'])} USD/MWh",
         "-" * 64,
-        "Autocorrelación    : " + "  ".join(f"{k.replace('lag_', 'L')}={_num(v, '.3f')}" for k, v in acf.items()),
+        "Autocorrelación    : " + "  ".join(f"{k.replace('lag_', 'L')}h={_num(v, '.3f')}" for k, v in acf.items()),
     ]
     breakdown = stats.get("regime_breakdown")
     lines.append("-" * 64)
@@ -221,8 +222,8 @@ def format_diagnostics_report(stats: Dict[str, Any]) -> str:
             ("Desv.est. USD/MWh", lambda s: _num(s["std"])),
             ("p50 USD/MWh", lambda s: _num(s["p50"])),
             ("p95 USD/MWh", lambda s: _num(s["p95"])),
-            ("Horas <= 1e-6", lambda s: _pct(s["zero_fraction"])),
-            ("Horas < 0", lambda s: _pct(s["negative_fraction"])),
+            (f"{unit} <= 1e-6", lambda s: _pct(s["zero_fraction"])),
+            (f"{unit} < 0", lambda s: _pct(s["negative_fraction"])),
             ("Spread medio", lambda s: _num(s["intraday_spread"]["mean"])),
             ("Spread p90", lambda s: _num(s["intraday_spread"]["p90"])),
         )

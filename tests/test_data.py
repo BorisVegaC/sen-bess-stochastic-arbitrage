@@ -949,4 +949,9 @@ def test_diagnostics_15min_matches_hourly_on_flat_quarters() -> None:
     assert s15["autocorrelation"]["lag_24"] == pytest.approx(s1["autocorrelation"]["lag_24"])
     table = format_resolution_comparison(s15, s1)
     assert "Curtosis" in table and "imputación" in table
-    assert "(15min)" in format_diagnostics_report(s15)
+    report15, report1 = format_diagnostics_report(s15), format_diagnostics_report(s1)
+    assert "(15min)" in report15
+    assert "Intervalos cmg <= 1e-6" in report15 and "Intervalos cmg < 0" in report15
+    assert "Horas cmg" not in report15 and "Horas cmg <= 1e-6" in report1
+    for lag in (1, 2, 24, 48, 168):
+        assert f"L{lag}h=" in report15 and f"L{lag}h=" in report1

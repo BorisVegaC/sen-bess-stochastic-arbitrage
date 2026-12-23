@@ -381,11 +381,20 @@ def test_optional_endpoint_tolerates_server_failure(status: int) -> None:
     assert client.fetch_optional(lambda: client.fetch_cmg_programado_pcp("2026-01-01", "2026-01-01")) is None
 
 
+def test_programado_v3_requires_start_date() -> None:
+    client, session, _ = _client(_page(), _page())
+    with pytest.raises(TypeError):
+        client.fetch_cmg_programado_v3()  # type: ignore[call-arg]
+    client.fetch_cmg_programado_v3("2026-01-01")
+    assert _params(session) == {"startDate": "2026-01-01", "page": 0, "limit": 1000, "user_key": KEY}
+    client.fetch_cmg_programado_v3("2026-01-01", "2026-01-02")
+    assert _params(session, 1)["endDate"] == "2026-01-02"
+
+
 def test_optional_endpoint_tolerates_network_but_not_credentials() -> None:
     client, session, _ = _client(requests.ReadTimeout("x"), _resp(403), _page(), max_retries=0)
-    assert client.fetch_optional(client.fetch_cmg_programado_v3) is None
+    assert client.fetch_optional(lambda: client.fetch_cmg_programado_v3("2026-01-01")) is None
     assert session.get.call_args.args[0].endswith("/costo-marginal-programado/v3/findAll")
-    assert set(session.get.call_args.kwargs["params"]) == {"page", "limit", "user_key"}
     with pytest.raises(CenApiError, match="403"):
         client.fetch_optional(client.fetch_cmg_online_8b)
     assert client.fetch_optional(lambda: client.fetch_cmg_programado_hourly("2026-01-01")) == []
