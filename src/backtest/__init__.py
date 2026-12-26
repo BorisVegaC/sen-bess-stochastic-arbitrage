@@ -1,1 +1,1 @@
-"""Paquete backtest (se implementa en fases posteriores)."""
+"""Backtest walk-forward causal: motor, estrategias, liquidación y métricas."""

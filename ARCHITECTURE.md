@@ -23,10 +23,11 @@ sen-bess-stochastic-arbitrage/
 │   ├── data/           # ingesta y limpieza -> parquet
 │   ├── physics/        # BatteryBESS (dinámica de SoC, límites, degradación)
 │   ├── battery/        # rainflow ASTM E1049-85 (conteo de ciclos, sin solver)
-│   ├── forecasting/    # escenarios probabilísticos de CMg a 24 h
-│   ├── optimization/   # Oráculo MILP, baseline de percentiles, MPC estocástico
-│   └── backtest/       # simulador rolling-horizon y métricas financieras
-├── scripts/            # utilidades de línea de comandos (fetch_sample, download_history, run_oracle_benchmark)
+│   ├── forecasting/    # pronósticos de CMg por slot local (4A); escenarios probabilísticos (4B)
+│   ├── optimization/   # Oráculo MILP, planificador day-ahead, MPC estocástico (4B)
+│   └── backtest/       # motor walk-forward causal, liquidación, métricas y corridas guardadas
+├── scripts/            # línea de comandos: fetch_sample, download_history, run_oracle_benchmark,
+│                       #   run_phase4a_baselines, run_phase4a_mutations
 └── tests/              # suite pytest
 ```
 
@@ -46,7 +47,7 @@ src/forecasting                  src/optimization.oracle
       │                           look-ahead permitido en producción)
       ▼
 src/optimization
-  ├─ percentile_baseline  (umbrales de carga/descarga por percentiles históricos)
+  ├─ day_ahead            (el MILP del oráculo sobre un pronóstico de 48 h)
   └─ stochastic_mpc       (Pyomo+HiGHS, escenarios -> primera acción)
       │   consulta restricciones a
       ▼
@@ -54,7 +55,7 @@ src/physics.BatteryBESS   (step / check_constraints / ciclos / degradación)
       ▲
       │
 src/backtest
-  rolling-horizon: en cada t -> forecast(t-1) -> decisión -> battery.step(CMg real t)
+  walk-forward: en cada decisión -> historia publicada -> pronóstico -> plan -> battery.step
   -> ledger (ingresos, costo degradación, ciclos) -> métricas financieras
 ```
 
@@ -64,9 +65,9 @@ src/backtest
 |---|---|---|
 | `data` | archivos CEN en `data/raw/` | `DataFrame` horario `cmg_usd_mwh` en parquet |
 | `physics` | acción `(charge_mw, discharge_mw, dt_h)` | `StepResult` + estado de SoC |
-| `forecasting` | serie CMg con timestamps `<= t-1` | matriz `(n_escenarios, 24)` + probabilidades |
-| `optimization` | escenarios (o CMg real en el oráculo), estado de `BatteryBESS` | plan de potencias; solo la primera acción se ejecuta |
-| `backtest` | serie procesada, forecaster, estrategia, batería | ledger horario y métricas (ingreso neto, ciclos, % del oráculo, Sharpe, drawdown) |
+| `forecasting` | instante de decisión, horizonte e historia ya truncada | un CMg por intervalo (4A); escenarios + probabilidades (4B) |
+| `optimization` | pronóstico (o CMg real en el oráculo), estado de `BatteryBESS` | plan de potencias; solo se ejecuta el tramo hasta la próxima decisión |
+| `backtest` | serie procesada, estrategia, batería | despacho, ledger por intervalo y por día, métricas (neto, ciclos, % del oráculo, drawdown) |
 
 ## Ingesta API v4 (15 min)
 
@@ -115,6 +116,46 @@ data: serie canónica 15 min o 1 h ───────────────
   `BatteryBESS.degradation_cost_usd_per_mwh`.
 * El oráculo ve el futuro: es una cota, nunca una estrategia de backtest.
 
+## Baselines causales walk-forward (Fase 4A)
+
+```
+data: serie canónica 15 min (la de 1 h es la media de sus cuartos)
+  │
+  ▼
+backtest.walk_forward ── visible_history: solo timestamp < decisión - info_lag_hours
+  │      ├─ ForecastMilpPolicy    pronóstico -> MILP de 48 h (optimization.day_ahead) -> ejecuta d
+  │      ├─ QuantileRulePolicy    dow_4w contra Q25/Q75 de d-28..d-1                  -> ejecuta d
+  │      └─ ReactiveLagPolicy     pi_{t-1} contra esos cuantiles                      -> ejecuta un intervalo
+  ▼
+physics.BatteryBESS (el SoC pasa de un día al siguiente; nunca se reinicia)
+  ▼
+backtest.settlement: precio realizado, factibilidad por paso, un solo rainflow y conciliación < 1e-6 USD
+  ▼
+backtest.run_store -> results/phase4a/<base>{.json, .csv, _daily.parquet, _dispatch.parquet}
+```
+
+* **Agregar un modelo (4B):** un objeto con `name` y `predict(decision_ts, target_timestamps,
+  history_df)`, su entrada en `BASELINES` y su caso en `build_policy` (`backtest/baseline_runs.py`).
+  El motor, la liquidación y la persistencia no cambian.
+* **Alineación:** los días pasados se proyectan por `(hora, minuto, fold)`, no por posición. Un día
+  de 92 cuartos no tiene 00:00-00:45: si un objetivo lo necesita, lo aportan los demás donantes o el
+  día previo más cercano que lo tenga.
+* **Desfase de publicación:** solo donan días locales publicados completos, y los que faltan no se
+  reemplazan por otros más antiguos. Con 24 h, `sma_7d` usa `d-7..d-2`, los cuantiles `d-28..d-2` y
+  `persist_d1` el último día publicado (`d-2`).
+* **Techo:** `oracle_48h_oos` es el mismo motor con previsión perfecta. Reproduce a
+  `solve_rolling_oracle` donde las ventanas coinciden; tras un cambio de hora no lo hacen, porque
+  aquel avanza 24 h UTC y este por día local.
+* **Fronteras:** las corridas por MILP terminan en el SoC inicial. Las dos reglas terminan donde
+  queden (`soc_end_mwh`), por lo que en rangos de pocos días su captura incluye energía no devuelta.
+* **Desgaste diario:** el rainflow es uno solo para todo el rango. Cada medio ciclo se devenga a
+  medida que se profundiza, así que la serie diaria suma exactamente el costo total.
+* **`--resume`** reutiliza una corrida solo si coinciden sus parámetros y la huella de sus precios. Si un
+  cambio de código altera resultados hay que subir `ENGINE_VERSION`.
+* Las series guardadas se recortan sin volver a optimizar:
+  `daily[daily["date"].between("2024-08-12", "2026-12-13")]`; `settle` reliquida cualquier tramo contiguo
+  del despacho.
+
 ## Garantía anti look-ahead
 
 * **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
@@ -122,13 +163,16 @@ data: serie canónica 15 min o 1 h ───────────────
   puede suponerse conocido en `t-1`; el conjunto de información debe usar CMg online
   y CMg programado (PCP/PID) según su hora de publicación.
 
-* El backtester entrega al forecaster y a la estrategia una vista truncada
-  `series.loc[:t-1h]`; nunca el DataFrame completo.
+* El motor entrega al pronosticador y a la estrategia la historia ya truncada
+  (`visible_history`); nunca el DataFrame completo. `info_lag_hours` = 0 supone el CMg conocido
+  apenas termina el intervalo, lo que es optimista para el real; 24 mide esa sensibilidad.
 * El CMg de la hora `t` solo se usa para liquidar la acción ya decidida.
 * Los parámetros estadísticos (percentiles, ajustes de modelos) se calculan sobre
   ventanas que terminan en `t-1`.
-* Los tests de `backtest` incluirán una prueba que perturba datos futuros y verifica
-  que las decisiones pasadas no cambian.
+* `tests/test_walk_forward.py` perturba todos los precios no publicados (×100 + 500), también en los
+  5 días con cambio de hora, y exige que pronóstico y despacho no cambien.
+  `scripts/run_phase4a_mutations.py` inyecta fallas deliberadas (fugas, drift, contabilidad) y exige
+  que la suite las detecte todas.
 
 ## Estado de implementación
 
@@ -139,6 +183,5 @@ data: serie canónica 15 min o 1 h ───────────────
 | 2.5 | Hooks VPP en `physics`, `data/cen_api.py` (SIP v4), `scripts/fetch_sample.py` | **Completada** |
 | 2.6 | Resolución de 15 min, API v4 verificada, `scripts/download_history.py` | **Completada** |
 | 3 | `battery/rainflow.py`, `optimization` (degradación PWL y oráculo MILP), `scripts/run_oracle_benchmark.py` | **Completada** |
-| 3b | `optimization`: baseline de percentiles | Pendiente |
-| 4 | `forecasting` + MPC estocástico | Pendiente |
-| 5 | `backtest` y métricas financieras | Pendiente |
+| 4A | `forecasting` (persistencias y medias por slot), `backtest` (motor, liquidación, métricas), `optimization/day_ahead.py`, `scripts/run_phase4a_baselines.py`; incluye los baselines de percentiles | **Completada** |
+| 4B | `forecasting` probabilístico + MPC estocástico | Pendiente |

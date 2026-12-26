@@ -1,0 +1,278 @@
+"""Prueba por mutaciones de la Fase 4A: inyecta fallas deliberadas y exige que la suite las detecte.
+
+Uso, desde la raíz del repo::
+
+    python scripts/run_phase4a_mutations.py [--jobs 6] [--only TEXTO ...]
+
+Cada falla se aplica sobre una copia temporal del repo, nunca sobre el original,
+y ahí se corre la suite de la Fase 4A hasta el primer test que falle. Cuenta como
+detectada solo si falla un test: un mutante que no se puede importar es un error
+de esta herramienta, no un acierto. La copia sin mutar debe pasar completa.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Dict, Final, NamedTuple, Optional, Sequence, Tuple
+
+ROOT: Final[Path] = Path(__file__).resolve().parents[1]
+TIMEOUT_S: Final[int] = 400
+
+ENGINE: Final[str] = "src/backtest/walk_forward.py"
+POLICIES: Final[str] = "src/backtest/policies.py"
+SETTLEMENT: Final[str] = "src/backtest/settlement.py"
+METRICS: Final[str] = "src/backtest/metrics.py"
+RUNS: Final[str] = "src/backtest/baseline_runs.py"
+STORE: Final[str] = "src/backtest/run_store.py"
+SLOTS: Final[str] = "src/forecasting/local_slots.py"
+MODELS: Final[str] = "src/forecasting/baselines.py"
+PLANNER: Final[str] = "src/optimization/day_ahead.py"
+RAINFLOW: Final[str] = "src/battery/rainflow.py"
+CLI: Final[str] = "scripts/run_phase4a_baselines.py"
+
+FORECASTING: Final[str] = "tests/test_forecasting.py"
+WALK_FORWARD: Final[str] = "tests/test_walk_forward.py"
+SETTLING: Final[str] = "tests/test_settlement.py"
+COMMAND_LINE: Final[str] = "tests/test_phase4a_cli.py"
+SUITE: Final[Tuple[str, ...]] = (FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE)
+
+
+class Mutant(NamedTuple):
+    """Una falla deliberada.
+
+    Attributes:
+        name: Qué error reproduce.
+        first: Archivo de tests por el que se empieza (solo ahorra tiempo).
+        edits: Reemplazos ``(archivo, original, mutado)``; cada original debe
+            aparecer exactamente una vez.
+    """
+
+    name: str
+    first: str
+    edits: Tuple[Tuple[str, str, str], ...]
+
+
+def _m(name: str, first: str, *edits: Tuple[str, str, str]) -> Mutant:
+    return Mutant(name, first, edits)
+
+
+CUTOFF: Final[str] = "cutoff = decision_ts - pd.Timedelta(hours=info_lag_hours)"
+VISIBLE: Final[str] = 'return prices.iloc[: int(prices.index.searchsorted(cutoff, side="left"))]'
+MUTANTS: Final[Tuple[Mutant, ...]] = (
+    # --- Fuga de información
+    _m("fuga del intervalo d 00:00", WALK_FORWARD, (ENGINE, 'side="left"', 'side="right"')),
+    _m("shift(-1) sobre la historia", WALK_FORWARD, (
+        ENGINE, VISIBLE, VISIBLE.replace("prices.iloc", 'prices.assign(cmg_usd_mwh=prices["cmg_usd_mwh"].shift(-1, '
+                                                        "fill_value=0.0)).iloc"))),
+    _m("rolling(center=True) en sma_7d", WALK_FORWARD,
+       (ENGINE, CUTOFF, "cutoff = decision_ts + pd.Timedelta(days=4)"),
+       (MODELS, "_days_before(decision, range(1, 8))", "_days_before(decision, range(-3, 4))")),
+    _m("info_lag_hours ignorado", WALK_FORWARD, (ENGINE, CUTOFF, "cutoff = decision_ts")),
+    _m("la reactiva ve pi_t", WALK_FORWARD, (
+        ENGINE, "visible_history(prices, window.decision_ts, info_lag_hours)",
+        'visible_history(prices, window.decision_ts + pd.Timedelta(hours=dt_h * (policy.cadence == "interval")), '
+        "info_lag_hours)")),
+    _m("la reactiva usa pi_{t-2}", WALK_FORWARD, (POLICIES, ".to_numpy()[-1:]", ".to_numpy()[-2:-1]")),
+    _m("previsión perfecta en un modelo causal", COMMAND_LINE,
+       (RUNS, "if spec.model == ORACLE else", 'if spec.model in (ORACLE, "sma_7d") else')),
+    # --- Cambios de hora
+    _m("shift(96) posicional, con drift tras el DST", FORECASTING, (
+        SLOTS, "minute = np.asarray(local.hour * 60 + local.minute, dtype=np.int64)",
+        "minute = np.arange(len(index_utc), dtype=np.int64) * "
+        "int((index_utc[1] - index_utc[0]).total_seconds() // 60) % MINUTES_PER_DAY")),
+    _m("fold=1 copia 22:00-22:45", FORECASTING,
+       (SLOTS, "profile[codes % MINUTES_PER_DAY]", "profile[codes % MINUTES_PER_DAY - 60]")),
+    _m("fold=1 del donante ignorado", FORECASTING, (SLOTS, "exact = profile[codes]", "exact = profile[codes % 1440]")),
+    _m("00:00-00:45 ausente rellenado con 01:00", FORECASTING, (
+        SLOTS, "mean[missing] = project_profile(day_profiles(history_df, day, day)[day], codes[missing])",
+        "mean[missing] = mean[np.flatnonzero(missing) + int(missing.sum())]")),
+    _m("días de 24 h UTC en vez de días locales", WALK_FORWARD, (
+        ENGINE, "int(index.searchsorted(local_day_start_utc(day + ahead * ONE_DAY))) for ahead in (0, 1, 2)",
+        "min(len(index), (offset + ahead) * int(ONE_DAY / (index[1] - index[0]))) for ahead in (0, 1, 2)")),
+    # --- Modelos
+    _m("persist_d7 usa d-7 también para d+1", FORECASTING,
+       (MODELS, "_days_before(target, range(7, 8))", "_days_before(decision, range(7, 8))")),
+    _m("dow_4w con solo 3 semanas", FORECASTING, (MODELS, "range(7, 29, 7)", "range(7, 28, 7)")),
+    _m("sma_7d corrida un día", FORECASTING, (MODELS, "range(1, 8)", "range(2, 9)")),
+    _m("persist_d1 usa d-2", FORECASTING,
+       (MODELS, "published: [published]", "published: [published - dt.timedelta(days=1)]")),
+    _m("primer día de historia incompleto aceptado", FORECASTING,
+       (SLOTS, "if history_df.index[0] > start or", "if history_df.index[0] > start + ONE_DAY or")),
+    _m("media dividida por todos los donantes", FORECASTING, (SLOTS, "np.maximum(count, 1)", "len(rows)")),
+    # --- Estado entre días
+    _m("SoC reiniciado cada día", WALK_FORWARD,
+       (ENGINE, "        decision = policy.decide(", "        simulator.reset()\n        decision = policy.decide(")),
+    _m("reparto por tramos no heredado", WALK_FORWARD,
+       (POLICIES, "state.net_power_mw, state.memory", "state.net_power_mw, None")),
+    _m("horizonte de 24 h en vez de 48 h", WALK_FORWARD, (ENGINE, "for ahead in (0, 1, 2)", "for ahead in (0, 1, 1)")),
+    _m("SoC terminal libre", WALK_FORWARD,
+       (PLANNER, 'OracleOptions(terminal_mode="fixed"', 'OracleOptions(terminal_mode="value_fn"')),
+    _m("R_rep no llega al optimizador", COMMAND_LINE,
+       (RUNS, "DayAheadPlanner(battery, degradation)", "DayAheadPlanner(battery, nmc_xu2018())")),
+    # --- Estrategias por cuantiles
+    _m("Q25 y Q75 invertidos", WALK_FORWARD,
+       (POLICIES, "cheap, dear = signal <= thresholds[0]", "dear, cheap = signal <= thresholds[0]")),
+    _m("ventana de cuantiles de 27 días", WALK_FORWARD,
+       (POLICIES, "day - window_days * ONE_DAY", "day - (window_days - 1) * ONE_DAY")),
+    _m("umbrales de la reactiva nunca se actualizan", WALK_FORWARD,
+       (POLICIES, "if day != window.day:", "if day is None:")),
+    # --- Liquidación
+    _m("rainflow día por día", SETTLING, (
+        RAINFLOW, "cycles = count_cycles(values, periodic=periodic)",
+        "day = 96 if values.size > 120 else 24\n"
+        "    import dataclasses\n"
+        "    cycles = [dataclasses.replace(c, start=c.start + k, end=c.end + k)\n"
+        "              for k in range(0, values.size - 1, day)\n"
+        "              for c in count_cycles(values[k : k + day + 1], periodic=periodic)]")),
+    _m("VOM no descontado", SETTLING,
+       (SETTLEMENT, "net = gross - vom - rainflow.cost_usd", "net = gross - rainflow.cost_usd")),
+    _m("liquidación a precio pronosticado", SETTLING, (
+        SETTLEMENT, "price = prices[CMG_COLUMN].to_numpy(dtype=np.float64)",
+        'price = dispatch["forecast_usd_mwh"].to_numpy()')),
+    _m("intervalo de 1 h para la serie de 15 min", SETTLING,
+       (SETTLEMENT, "dt_h = float(freq_step(infer_freq(prices)) / HOUR)", "dt_h = 1.0")),
+    _m("sin control de simultaneidad", SETTLING, (
+        SETTLEMENT, '"carga y descarga simultáneas": (np.minimum(charge, discharge), SIMULTANEITY_TOL_MW),', "")),
+    _m("sin control de balance de energía", SETTLING,
+       (SETTLEMENT, '"balance de energía": (np.abs(end - expected), SOC_TOL_MWH),', "")),
+    _m("sin control de continuidad del SoC", SETTLING, (
+        SETTLEMENT, '"SoC discontinuo": (np.abs(start - np.append(start[0], end[:-1])), SOC_TOL_MWH),', "")),
+    _m("conciliación con tolerancia de 1 MUSD", SETTLING,
+       (SETTLEMENT, "RECONCILIATION_TOL_USD: Final[float] = 1e-6", "RECONCILIATION_TOL_USD: Final[float] = 1e6")),
+    _m("desgaste repartido parejo dentro del ciclo", SETTLING, (
+        SETTLEMENT, "+= np.diff(config.stress(progress)) / 2.0",
+        "+= float(config.stress(np.array([depth]))[0]) / 2.0 / (progress.size - 1)")),
+    # --- Métricas
+    _m("captura neta sobre el ingreso del oráculo", SETTLING, (
+        METRICS, '_ratio(row["neto_usd"], oracle["neto_usd"])', '_ratio(row["neto_usd"], oracle["ingreso_usd"])')),
+    _m("MAPE en vez de WAPE", SETTLING, (
+        METRICS, "_ratio(float(error.sum()), float(np.abs(actual).sum()))",
+        "float(np.mean(error / np.maximum(np.abs(actual), 1e-9)))")),
+    _m("drawdown sin el cero inicial", SETTLING,
+       (METRICS, "np.concatenate(([0.0], np.cumsum(pnl)))", "np.cumsum(pnl)")),
+    _m("P&L neto diario sin desgaste", SETTLING, (
+        METRICS, 'days["pnl_daily_gross_usd"] - days["desgaste_usd"]', 'days["pnl_daily_gross_usd"]')),
+    _m("prima sub-horaria con signo invertido", SETTLING, (
+        METRICS, 'fine["neto_usd"] - held["neto_usd"], held["neto_usd"]',
+        'held["neto_usd"] - fine["neto_usd"], held["neto_usd"]')),
+    # --- Persistencia y CLI
+    _m("--resume no compara parámetros ni precios", COMMAND_LINE,
+       (STORE, ' and _matches(report["identity"], identity)', "")),
+    _m("captura con un oráculo de otros precios", COMMAND_LINE,
+       (STORE, ' and _matches(report["identity"], shared_identity)', "")),
+    _m("nombre de archivo sin R_rep", COMMAND_LINE,
+       (CLI, 'f"rrep{format_quantity(spec.replacement_cost_usd_per_mwh)}",', "")),
+    _m("nombre de archivo sin desfase", COMMAND_LINE, (CLI, 'f"lag{spec.info_lag_hours}h",', "")),
+    _m("cuantiles fuera del nombre de archivo", COMMAND_LINE,
+       (RUNS, "if not self.uses_quantiles or self.quantiles == DEFAULT_QUANTILES:", "if True:")),
+    _m("JSON escrito antes que las series", COMMAND_LINE, (
+        STORE, "{**others, files.csv: lambda path: row.to_csv(path, index=False), files.json: json_writer(report)}",
+        "{files.json: json_writer(report), **others, files.csv: lambda path: row.to_csv(path, index=False)}")),
+    _m("escritura no atómica", COMMAND_LINE, (
+        STORE, "from data.atomic_io import json_writer, write_files_atomically\n",
+        "from data.atomic_io import json_writer\n\n\n"
+        "def write_files_atomically(writers):\n"
+        "    for path, write in writers.items():\n"
+        "        path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        write(path)\n")),
+)
+
+
+class Outcome(NamedTuple):
+    """Resultado de correr la suite sobre una copia."""
+
+    code: Optional[int]
+    detail: str
+    seconds: float
+
+
+def mutate(folder: Path, mutant: Mutant) -> None:
+    """Aplica una mutación en ``folder``.
+
+    Raises:
+        ValueError: El texto original no está exactamente una vez.
+        SyntaxError: El resultado no es Python válido.
+    """
+    for name, original, replacement in mutant.edits:
+        path = folder / name
+        text = path.read_text(encoding="utf-8")
+        if text.count(original) != 1:
+            raise ValueError(f"{mutant.name}: en {name} aparece {text.count(original)} veces, no una: {original}")
+        text = text.replace(original, replacement)
+        ast.parse(text, name)
+        path.write_text(text, encoding="utf-8")
+
+
+def run_suite(files: Sequence[str], mutant: Optional[Mutant] = None) -> Outcome:
+    """Corre ``files`` en una copia del repo, con la mutación o sin ninguna (control)."""
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="mut4a_", ignore_cleanup_errors=True) as name:
+        folder = Path(name)
+        for part in ("src", "scripts", "tests"):
+            shutil.copytree(ROOT / part, folder / part, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ROOT / "pyproject.toml", folder)
+        if mutant is not None:
+            try:
+                mutate(folder, mutant)
+            except (ValueError, SyntaxError) as exc:
+                return Outcome(None, str(exc), time.perf_counter() - started)
+        command = [sys.executable, "-m", "pytest", "-q", "-W", "error", "--tb=no", "-p", "no:cacheprovider",
+                   f"--basetemp={folder / 'tmp'}", *(["-x"] if mutant else []), *files]
+        environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+        try:
+            result = subprocess.run(command, cwd=folder, env=environment, capture_output=True, encoding="utf-8",
+                                    errors="replace", timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return Outcome(None, f"no terminó en {TIMEOUT_S} s", time.perf_counter() - started)
+    failed = re.search(r"^(?:FAILED|ERROR) (?:tests[\\/])?(\S+)", result.stdout, re.MULTILINE)
+    lines = [line for line in (result.stdout + result.stderr).splitlines() if line.strip()]
+    detail = failed.group(1) if failed else (lines[-1] if lines else "sin salida")
+    return Outcome(result.returncode, detail, time.perf_counter() - started)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """0 si el control pasa y se detectan todas las mutaciones; 1 si no."""
+    parser = argparse.ArgumentParser(description="Mutaciones de la Fase 4A.")
+    parser.add_argument("--jobs", type=int, default=6, help="Copias en paralelo (defecto %(default)s).")
+    parser.add_argument("--only", nargs="+", help="Solo las mutaciones cuyo nombre contiene alguno de estos textos.")
+    args = parser.parse_args(argv)
+    chosen = [m for m in MUTANTS if not args.only or any(text in m.name for text in args.only)]
+    outcomes: Dict[str, Outcome] = {}
+    with ThreadPoolExecutor(max(args.jobs, 1)) as pool:
+        control = [pool.submit(run_suite, [path]) for path in SUITE]
+        futures = {
+            pool.submit(run_suite, sorted(SUITE, key=lambda path: path != mutant.first), mutant): mutant.name
+            for mutant in chosen
+        }
+        try:
+            for done, future in enumerate(as_completed(futures), start=1):
+                name, outcome = futures[future], future.result()
+                outcomes[name] = outcome
+                verdict = "INVÁLIDA" if outcome.code not in (0, 1) else "detectada" if outcome.code else "NO DETECTADA"
+                print(f"[{done:>2}/{len(chosen)}] {verdict:<13}{name:<46}{outcome.detail}  ({outcome.seconds:.0f} s)",
+                      flush=True)
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)  # las copias en curso terminan y se borran
+            raise
+        clean = [future.result() for future in control]
+    passes = all(outcome.code == 0 for outcome in clean)
+    caught = sum(outcome.code == 1 for outcome in outcomes.values())
+    print(f"\nControl sin mutar: {'pasa' if passes else 'FALLA'}")
+    for path, outcome in zip(SUITE, clean):
+        print(f"  {path:<32}{outcome.detail}")
+    print(f"Mutaciones detectadas: {caught} de {len(chosen)}")
+    return 0 if passes and caught == len(chosen) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,1 +1,1 @@
-"""Paquete forecasting (se implementa en fases posteriores)."""
+"""Pronósticos causales de CMg: contrato, alineación por slot local y modelos de referencia."""
