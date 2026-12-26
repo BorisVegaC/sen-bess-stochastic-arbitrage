@@ -48,6 +48,8 @@ BASELINES: Final[Dict[str, Track]] = {
     RULE: "day_ahead",
     REACTIVE: "real_time",
 }
+# La regla compara el pronóstico de dow_4w con sus umbrales: no emite uno propio y no informa error de pronóstico
+NOT_REPORTED: Final[Dict[str, Dict[str, None]]] = {RULE: {"mae": None, "rmse": None, "wape": None}}
 
 
 @dataclass(frozen=True)
@@ -167,7 +169,7 @@ def _settled_run(
         "track": BASELINES[spec.model],
         "label": spec.label,
         "identity": spec.identity(resolution),
-        "summary": summarize(settlement, daily, battery),
+        "summary": {**summarize(settlement, daily, battery), **NOT_REPORTED.get(spec.model, {})},
         "reconciliation": {
             "identity": "neto_usd = ingreso_usd - vom_usd - desgaste_usd",
             "tolerance_usd": RECONCILIATION_TOL_USD,

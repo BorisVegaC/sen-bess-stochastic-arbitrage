@@ -22,7 +22,16 @@ from typing import Any, Dict, Final, List, Mapping, NamedTuple, Optional, Tuple
 
 import pandas as pd
 
-from backtest.baseline_runs import BASELINES, HELD, ORACLE, RESOLUTIONS, RunSpec, SettledRun, run_baseline
+from backtest.baseline_runs import (
+    BASELINES,
+    HELD,
+    NOT_REPORTED,
+    ORACLE,
+    RESOLUTIONS,
+    RunSpec,
+    SettledRun,
+    run_baseline,
+)
 from backtest.metrics import against_oracle, subhourly_premium
 from data.atomic_io import json_writer, write_files_atomically
 
@@ -144,7 +153,7 @@ def compare_runs(folder: Path, group: str, shared_identity: Mapping[str, Any]) -
             runs[report["label"], report["identity"]["resolution"]] = (run_files(folder, path.stem), report)
 
     for (label, resolution), (files, report) in runs.items():
-        summary = dict(report["summary"])
+        summary = {**report["summary"], **NOT_REPORTED.get(report["identity"]["model"], {})}
         if (ORACLE, resolution) in runs:
             summary.update(against_oracle(summary, runs[ORACLE, resolution][1]["summary"]))
         if resolution == "15min" and (label, HELD) in runs:

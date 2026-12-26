@@ -241,7 +241,7 @@ def print_comparison(rows: Sequence[Dict[str, Any]]) -> None:
         if section:
             table = {"modelo": [row["model"] for row in section], "resolución": [row["resolution"] for row in section]}
             for column, (heading, fmt) in SHOWN.items():
-                table[heading] = ["-" if row[column] is None else fmt(row[column]) for row in section]
+                table[heading] = ["—" if row[column] is None else fmt(row[column]) for row in section]
             body = pd.DataFrame(table).to_string(index=False)
             print(f"\n  {title}\n" + "\n".join(f"  {line}" for line in body.splitlines()))
 

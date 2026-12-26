@@ -152,6 +152,24 @@ def test_real_time_and_ceiling_are_reported_apart_from_day_ahead(
     assert marks == sorted(marks) and out.index("reactive_lag1") > marks[-1] and "nan" not in out.lower()
 
 
+def test_the_rule_does_not_report_the_forecast_error_of_dow_4w(
+    matrix: Path, cli: ModuleType, capsys: pytest.CaptureFixture
+) -> None:
+    errors = ["mae", "rmse", "wape"]
+    for resolution in ("15min", "1h", "1h-to-15min"):
+        rule, source = (_report(matrix, resolution, model)["summary"] for model in ("rule_quantile_28d", "dow_4w"))
+        assert [rule[name] for name in errors] == [None] * 3 and min(source[name] for name in errors) > 0.0
+    table = pd.read_csv(matrix / f"{GROUP}_comparacion.csv").set_index("model")
+    missing = table[errors].isna().all(axis=1)
+    assert missing["rule_quantile_28d"].all() and not missing.drop("rule_quantile_28d").any()
+
+    rows = json.loads((matrix / f"{GROUP}_comparacion.json").read_text(encoding="utf-8"))["day_ahead"]
+    cli.print_comparison([row for row in rows if row["resolution"] == "15min"])
+    cells = [line.split() for line in capsys.readouterr().out.splitlines() if " 15min " in line]
+    wape = {row[0]: row[-1] for row in cells}
+    assert wape["rule_quantile_28d"] == "—" and wape["dow_4w"].endswith("%")
+
+
 def test_stored_series_can_be_cut_and_settled_without_optimizing(matrix: Path) -> None:
     stem = matrix / f"{GROUP}_15min_dow_4w"
     ledger, daily = (pd.read_parquet(f"{stem}_{kind}.parquet") for kind in ("dispatch", "daily"))
@@ -194,6 +212,22 @@ def test_resume_only_runs_what_is_missing(run: Run, executed: List[str], tmp_pat
     executed.clear()
     assert run("--models", *models) == 0  # sin --resume se recalcula todo
     assert executed == models
+
+
+def test_resume_clears_the_borrowed_error_of_runs_saved_before(
+    run: Run, executed: List[str], tmp_path: Path
+) -> None:
+    models, path = ["dow_4w", "rule_quantile_28d"], tmp_path / "out" / f"{GROUP}_1h_rule_quantile_28d.json"
+    assert run("--models", *models) == 0
+    clean = _snapshot(tmp_path / "out")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    report["summary"].update(mae=1.0, rmse=1.0, wape=0.5)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    executed.clear()
+    assert run("--models", *models, "--resume") == 0
+    after = _snapshot(tmp_path / "out")
+    assert executed == [] and after[path.name][0] == clean[path.name][0]
+    assert all(after[name] == clean[name] for name in clean if name.endswith(".parquet"))
 
 
 def test_resume_does_not_reuse_runs_made_with_other_prices(run: Run, executed: List[str], tmp_path: Path) -> None:

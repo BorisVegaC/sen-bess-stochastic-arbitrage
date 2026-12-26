@@ -141,8 +141,19 @@ backtest.run_store -> results/phase4a/<base>{.json, .csv, _daily.parquet, _dispa
   de 92 cuartos no tiene 00:00-00:45: si un objetivo lo necesita, lo aportan los demás donantes o el
   día previo más cercano que lo tenga.
 * **Desfase de publicación:** solo donan días locales publicados completos, y los que faltan no se
-  reemplazan por otros más antiguos. Con 24 h, `sma_7d` usa `d-7..d-2`, los cuantiles `d-28..d-2` y
-  `persist_d1` el último día publicado (`d-2`).
+  reemplazan por otros más antiguos. Con 24 h:
+
+  | Modelo | Días que usa |
+  |---|---|
+  | `sma_7d` | **6 días**, `d-7..d-2`; no 7 (`d-8..d-2`). Falta siempre el día de la semana de `d-1` |
+  | `persist_d1` | el último publicado, `d-2` |
+  | cuantiles de `rule_quantile_28d` y `reactive_lag1` | 27 días, `d-28..d-2` |
+  | `persist_d7`, `dow_4w` | los mismos que sin desfase |
+
+  Por eso la pérdida de `sma_7d` entre 0 y 24 h mezcla el desfase con promediar un día menos.
+* **Error de pronóstico:** `rule_quantile_28d` decide con el pronóstico de `dow_4w` y no emite uno propio:
+  `mae`, `rmse` y `wape` quedan en `null` (`—` en la tabla). La señal que usó sigue en `forecast_usd_mwh`. El
+  error de `reactive_lag1` es el de su señal, el último precio publicado, y no se compara con los day-ahead.
 * **Techo:** `oracle_48h_oos` es el mismo motor con previsión perfecta. Reproduce a
   `solve_rolling_oracle` donde las ventanas coinciden; tras un cambio de hora no lo hacen, porque
   aquel avanza 24 h UTC y este por día local.

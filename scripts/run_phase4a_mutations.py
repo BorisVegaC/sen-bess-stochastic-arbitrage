@@ -165,6 +165,8 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
     _m("prima sub-horaria con signo invertido", SETTLING, (
         METRICS, 'fine["neto_usd"] - held["neto_usd"], held["neto_usd"]',
         'held["neto_usd"] - fine["neto_usd"], held["neto_usd"]')),
+    _m("la regla informa el WAPE de dow_4w", COMMAND_LINE,
+       (RUNS, '{RULE: {"mae": None, "rmse": None, "wape": None}}', "{}")),
     # --- Persistencia y CLI
     _m("--resume no compara parámetros ni precios", COMMAND_LINE,
        (STORE, ' and _matches(report["identity"], identity)', "")),
