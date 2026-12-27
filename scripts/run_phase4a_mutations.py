@@ -39,12 +39,16 @@ MODELS: Final[str] = "src/forecasting/baselines.py"
 PLANNER: Final[str] = "src/optimization/day_ahead.py"
 RAINFLOW: Final[str] = "src/battery/rainflow.py"
 CLI: Final[str] = "scripts/run_phase4a_baselines.py"
+INFERENCE: Final[str] = "src/backtest/inference.py"
+DIAGNOSTICS: Final[str] = "src/backtest/diagnostics.py"
+ANALYSIS: Final[str] = "scripts/analyze_phase4a_diagnostics.py"
 
 FORECASTING: Final[str] = "tests/test_forecasting.py"
 WALK_FORWARD: Final[str] = "tests/test_walk_forward.py"
 SETTLING: Final[str] = "tests/test_settlement.py"
 COMMAND_LINE: Final[str] = "tests/test_phase4a_cli.py"
-SUITE: Final[Tuple[str, ...]] = (FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE)
+STATISTICS: Final[str] = "tests/test_phase4a_diagnostics.py"
+SUITE: Final[Tuple[str, ...]] = (FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS)
 
 
 class Mutant(NamedTuple):
@@ -66,6 +70,7 @@ def _m(name: str, first: str, *edits: Tuple[str, str, str]) -> Mutant:
     return Mutant(name, first, edits)
 
 
+EVERY_DAY: Final[str] = "len(days) == 0 or len(cut) != len(days) or not (cut.index == days).all()"
 CUTOFF: Final[str] = "cutoff = decision_ts - pd.Timedelta(hours=info_lag_hours)"
 VISIBLE: Final[str] = 'return prices.iloc[: int(prices.index.searchsorted(cutoff, side="left"))]'
 MUTANTS: Final[Tuple[Mutant, ...]] = (
@@ -187,6 +192,38 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
         "    for path, write in writers.items():\n"
         "        path.parent.mkdir(parents=True, exist_ok=True)\n"
         "        write(path)\n")),
+    # --- Diagnóstico estadístico (4A.5)
+    _m("bootstrap de días sueltos, sin bloques", STATISTICS,
+       (INFERENCE, "np.where(restart[step], draw[step], (position + 1) % length)", "draw[step]")),
+    _m("bloques de la mitad del largo pedido", STATISTICS, (INFERENCE, "< 1.0 / mean_block", "< 2.0 / mean_block")),
+    _m("intervalo de 90 % rotulado 95 %", STATISTICS,
+       (INFERENCE, "LEVEL: Final[float] = 0.95", "LEVEL: Final[float] = 0.90")),
+    _m("Newey-West sin núcleo de Bartlett", STATISTICS,
+       (INFERENCE, "weights = 1.0 - np.arange(lags + 1) / (lags + 1.0)", "weights = np.ones(lags + 1)")),
+    _m("valor p de una cola", STATISTICS, (INFERENCE, "float(2.0 * stats.t.sf(", "float(stats.t.sf(")),
+    _m("Holm sin acumular el máximo", STATISTICS,
+       (INFERENCE, "np.maximum.accumulate((p.size - np.arange(p.size)) * p[order])",
+        "((p.size - np.arange(p.size)) * p[order])")),
+    _m("correlación de un día constante aceptada", STATISTICS,
+       (INFERENCE, "FLAT: Final[float] = 1e-12", "FLAT: Final[float] = -1.0")),
+    _m("ventana sin su último día", STATISTICS,
+       (DIAGNOSTICS, "(table.index <= pd.Timestamp(last))]", "(table.index < pd.Timestamp(last))]"),
+       (DIAGNOSTICS, EVERY_DAY, "len(cut) == 0")),
+    _m("días faltantes o repetidos aceptados", STATISTICS, (DIAGNOSTICS, EVERY_DAY, "len(cut) == 0")),
+    _m("ventana definitiva con un día preliminar", STATISTICS,
+       (DIAGNOSTICS, '"854d": (dt.date(2024, 8, 12), dt.date(2026, 12, 13))',
+        '"854d": (dt.date(2024, 8, 12), dt.date(2026, 12, 14))')),
+    _m("desgaste del regret con signo invertido", STATISTICS,
+       (DIAGNOSTICS, "- gross, wear - wear_top)", "- gross, wear_top - wear)")),
+    _m("cola de días redondeada hacia abajo", STATISTICS, (DIAGNOSTICS, "math.ceil(", "math.floor(")),
+    _m("diagnóstico con corridas de otros precios", STATISTICS,
+       (ANALYSIS, "if not is_complete(folder, files.json.stem, spec.identity(resolution)):", "if False:")),
+    _m("diagnóstico con series que no concilian", STATISTICS, (ANALYSIS, "if not gap < 1e-6:", "if False:")),
+    _m("anualización con días de 24 h", STATISTICS,
+       (ANALYSIS, 'hours = tables[required[0]][["n_intervals"]] / 4.0',
+        'hours = tables[required[0]][["n_intervals"]] * 0.0 + 24.0')),
+    _m("prima de 15 min con signo invertido", STATISTICS,
+       (ANALYSIS, "premium = take(fine, [span]) - base", "premium = base - take(fine, [span])")),
 )
 
 

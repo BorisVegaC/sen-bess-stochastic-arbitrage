@@ -25,9 +25,10 @@ sen-bess-stochastic-arbitrage/
 │   ├── battery/        # rainflow ASTM E1049-85 (conteo de ciclos, sin solver)
 │   ├── forecasting/    # pronósticos de CMg por slot local (4A); escenarios probabilísticos (4B)
 │   ├── optimization/   # Oráculo MILP, planificador day-ahead, MPC estocástico (4B)
-│   └── backtest/       # motor walk-forward causal, liquidación, métricas y corridas guardadas
+│   └── backtest/       # motor walk-forward causal, liquidación, métricas, corridas guardadas e inferencia
 ├── scripts/            # línea de comandos: fetch_sample, download_history, run_oracle_benchmark,
-│                       #   run_phase4a_baselines, run_phase4a_mutations
+│                       #   run_phase4a_baselines, run_phase4a_mutations, analyze_phase4a_diagnostics
+│                       #   (dibuja con phase4a_figures)
 └── tests/              # suite pytest
 ```
 
@@ -167,6 +168,25 @@ backtest.run_store -> results/phase4a/<base>{.json, .csv, _daily.parquet, _dispa
   `daily[daily["date"].between("2024-08-12", "2026-12-13")]`; `settle` reliquida cualquier tramo contiguo
   del despacho.
 
+## Diagnóstico estadístico (Fase 4A.5)
+
+`scripts/analyze_phase4a_diagnostics.py` lee las 168 corridas de `results/phase4a/` y escribe tablas CSV,
+`resumen.json` y figuras PNG en `results/phase4a_diagnostics/`. No optimiza nada. Se detiene si falta una
+corrida, si alguna usó otros precios o parámetros, o si su serie diaria no suma lo que dice su resumen.
+
+* **Ventanas** (`backtest.diagnostics.WINDOWS`): 861 días, los 854 con CMg definitivo (la base de todas las
+  demás tablas) y, desde el 2025-07-15, los 524 y 517 del holdout de la Fase 4B.
+* **Intervalos:** bootstrap estacionario por días, con bloque medio de 14 y 5000 réplicas. Las réplicas de un
+  período son las mismas para todas las series, así que toda diferencia es pareada. Un trimestre contiene unos
+  6 bloques: su intervalo es solo indicativo.
+* **Tests:** Diebold-Mariano sobre el diferencial diario de utilidad, con varianza de Newey-West a 7 y 14
+  rezagos. `p_holm` corrige por las comparaciones de la misma familia, ventana y resolución.
+* **Regret** = volumen (menos energía, al margen del techo) + margen (peor precio por MWh) + desgaste.
+* **Muestra previa al holdout:** es la única que puede usarse para elegir variables de la Fase 4B. Elegirlas
+  con la serie completa contaminaría su evaluación.
+* `backtest.inference` y `backtest.diagnostics` no dependen de los baselines: sirven igual para comparar los
+  modelos de la Fase 4B. Las figuras requieren `matplotlib`, que es una dependencia opcional.
+
 ## Garantía anti look-ahead
 
 * **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
@@ -195,4 +215,5 @@ backtest.run_store -> results/phase4a/<base>{.json, .csv, _daily.parquet, _dispa
 | 2.6 | Resolución de 15 min, API v4 verificada, `scripts/download_history.py` | **Completada** |
 | 3 | `battery/rainflow.py`, `optimization` (degradación PWL y oráculo MILP), `scripts/run_oracle_benchmark.py` | **Completada** |
 | 4A | `forecasting` (persistencias y medias por slot), `backtest` (motor, liquidación, métricas), `optimization/day_ahead.py`, `scripts/run_phase4a_baselines.py`; incluye los baselines de percentiles | **Completada** |
+| 4A.5 | `backtest/inference.py`, `backtest/diagnostics.py`, `scripts/analyze_phase4a_diagnostics.py` | **Completada** |
 | 4B | `forecasting` probabilístico + MPC estocástico | Pendiente |

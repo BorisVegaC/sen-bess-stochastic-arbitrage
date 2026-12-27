@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "mypy", "types-requests"]
+figures = ["matplotlib"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
