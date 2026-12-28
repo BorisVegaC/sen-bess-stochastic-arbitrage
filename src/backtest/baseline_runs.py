@@ -16,7 +16,7 @@ import hashlib
 import time
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
-from typing import Any, Dict, Final, Literal, Tuple
+from typing import Any, Dict, Final, Literal, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -27,6 +27,7 @@ from backtest.settlement import RECONCILIATION_TOL_USD, ReconciliationError, Set
 from backtest.walk_forward import DispatchPolicy, evaluation_slice, run_walk_forward
 from data.schema import CMG_COLUMN, Freq
 from forecasting.baselines import SLOT_FORECASTERS, PerfectForesight
+from forecasting.interface import PriceForecaster
 from optimization.day_ahead import DayAheadPlanner
 from optimization.degradation import DegradationConfig, nmc_xu2018
 from physics.battery import BatteryBESS
@@ -62,7 +63,7 @@ class RunSpec:
         end_eval: Último día local evaluado (inclusive).
         replacement_cost_usd_per_mwh: ``R_rep``.
         info_lag_hours: Desfase entre operación y publicación del precio.
-        model: Clave de ``BASELINES``.
+        model: Clave de ``BASELINES``, o el nombre de un modelo day-ahead cuyo pronóstico se entrega aparte.
         freq: Resolución a la que se decide.
         data_sha256: Huella de los precios usados (ver ``price_fingerprint``).
         quantiles: Umbrales de las estrategias por cuantiles.
@@ -140,21 +141,28 @@ def price_fingerprint(prices: pd.DataFrame) -> str:
 
 
 def build_policy(
-    spec: RunSpec, prices: pd.DataFrame, battery: BatteryBESS, degradation: DegradationConfig
+    spec: RunSpec,
+    prices: pd.DataFrame,
+    battery: BatteryBESS,
+    degradation: DegradationConfig,
+    forecaster: Optional[PriceForecaster] = None,
 ) -> DispatchPolicy:
-    """Estrategia de ``spec.model``. ``prices`` solo llega al oráculo."""
+    """Estrategia de ``spec.model``, o el MILP con ``forecaster`` si se entrega. ``prices`` solo llega al oráculo."""
     if spec.model == REACTIVE:
         return ReactiveLagPolicy(battery, spec.quantiles)
     if spec.model == RULE:
         return QuantileRulePolicy(SLOT_FORECASTERS["dow_4w"], battery, spec.quantiles)
-    forecaster = PerfectForesight(prices) if spec.model == ORACLE else SLOT_FORECASTERS[spec.model]
+    if forecaster is None:
+        forecaster = PerfectForesight(prices) if spec.model == ORACLE else SLOT_FORECASTERS[spec.model]
     return ForecastMilpPolicy(forecaster, DayAheadPlanner(battery, degradation))
 
 
-def dispatch_baseline(spec: RunSpec, prices: pd.DataFrame) -> pd.DataFrame:
+def dispatch_baseline(
+    spec: RunSpec, prices: pd.DataFrame, forecaster: Optional[PriceForecaster] = None
+) -> pd.DataFrame:
     """Decide y ejecuta todo el rango; ``prices`` debe tener la resolución ``spec.freq``."""
     battery = BatteryBESS()
-    policy = build_policy(spec, prices, battery, spec.degradation())
+    policy = build_policy(spec, prices, battery, spec.degradation(), forecaster)
     return run_walk_forward(
         prices, policy, battery, spec.start_eval, spec.end_eval, info_lag_hours=spec.info_lag_hours
     )
@@ -166,7 +174,7 @@ def _settled_run(
     battery = BatteryBESS()
     daily = daily_table(settlement.ledger, battery)
     report = {
-        "track": BASELINES[spec.model],
+        "track": BASELINES.get(spec.model, "day_ahead"),
         "label": spec.label,
         "identity": spec.identity(resolution),
         "summary": {**summarize(settlement, daily, battery), **NOT_REPORTED.get(spec.model, {})},
@@ -182,13 +190,16 @@ def _settled_run(
     return SettledRun(report, daily, settlement.ledger)
 
 
-def run_baseline(spec: RunSpec, quarter: pd.DataFrame, hourly: pd.DataFrame) -> Dict[str, SettledRun]:
+def run_baseline(
+    spec: RunSpec, quarter: pd.DataFrame, hourly: pd.DataFrame, forecaster: Optional[PriceForecaster] = None
+) -> Dict[str, SettledRun]:
     """Ejecuta una tarea completa.
 
     Args:
         spec: Parámetros.
         quarter: Serie canónica de 15 min, con la historia previa y hasta ``end_eval``.
         hourly: Media horaria de esos mismos cuartos.
+        forecaster: Pronóstico de un modelo que no está en ``BASELINES``, a la resolución ``spec.freq``.
 
     Returns:
         Resolución de liquidación -> corrida.
@@ -201,7 +212,7 @@ def run_baseline(spec: RunSpec, quarter: pd.DataFrame, hourly: pd.DataFrame) -> 
     started = time.perf_counter()
     battery, degradation = BatteryBESS(), spec.degradation()
     prices = quarter if spec.freq == "15min" else hourly
-    dispatch = dispatch_baseline(spec, prices)
+    dispatch = dispatch_baseline(spec, prices, forecaster)
     markets = {spec.freq: evaluation_slice(prices, spec.start_eval, spec.end_eval)}
     settlements = {spec.freq: settle(markets[spec.freq], dispatch, battery, degradation)}
     if spec.freq == "1h":

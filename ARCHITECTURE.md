@@ -23,12 +23,13 @@ sen-bess-stochastic-arbitrage/
 │   ├── data/           # ingesta y limpieza -> parquet
 │   ├── physics/        # BatteryBESS (dinámica de SoC, límites, degradación)
 │   ├── battery/        # rainflow ASTM E1049-85 (conteo de ciclos, sin solver)
-│   ├── forecasting/    # pronósticos de CMg por slot local (4A); escenarios probabilísticos (4B)
+│   ├── forecasting/    # pronósticos de CMg: por slot local (4A), LEAR y LightGBM (4B.1); escenarios (4B.2)
 │   ├── optimization/   # Oráculo MILP, planificador day-ahead, MPC estocástico (4B)
 │   └── backtest/       # motor walk-forward causal, liquidación, métricas, corridas guardadas e inferencia
 ├── scripts/            # línea de comandos: fetch_sample, download_history, run_oracle_benchmark,
 │                       #   run_phase4a_baselines, run_phase4a_mutations, analyze_phase4a_diagnostics
-│                       #   (dibuja con phase4a_figures)
+│                       #   (dibuja con phase4a_figures) y run_phase4b1 (usa analyze_phase4b1,
+│                       #   analyze_phase4b1_regime y phase4b1_figures)
 └── tests/              # suite pytest
 ```
 
@@ -135,9 +136,10 @@ backtest.settlement: precio realizado, factibilidad por paso, un solo rainflow y
 backtest.run_store -> results/phase4a/<base>{.json, .csv, _daily.parquet, _dispatch.parquet}
 ```
 
-* **Agregar un modelo (4B):** un objeto con `name` y `predict(decision_ts, target_timestamps,
-  history_df)`, su entrada en `BASELINES` y su caso en `build_policy` (`backtest/baseline_runs.py`).
-  El motor, la liquidación y la persistencia no cambian.
+* **Agregar un modelo:** un objeto con `name` y `predict(decision_ts, target_timestamps, history_df)`. Si es
+  un baseline fijo, su entrada en `BASELINES` y su caso en `build_policy` (`backtest/baseline_runs.py`); si se
+  ajusta con datos, se pasa como `forecaster` a `run_and_save`, como hace la Fase 4B.1. El motor, la
+  liquidación y la persistencia no cambian.
 * **Alineación:** los días pasados se proyectan por `(hora, minuto, fold)`, no por posición. Un día
   de 92 cuartos no tiene 00:00-00:45: si un objetivo lo necesita, lo aportan los demás donantes o el
   día previo más cercano que lo tenga.
@@ -187,6 +189,62 @@ corrida, si alguna usó otros precios o parámetros, o si su serie diaria no sum
 * `backtest.inference` y `backtest.diagnostics` no dependen de los baselines: sirven igual para comparar los
   modelos de la Fase 4B. Las figuras requieren `matplotlib`, que es una dependencia opcional.
 
+## LEAR y LightGBM day-ahead (Fase 4B.1)
+
+```
+data: 15 min y 1 h de ambas barras
+  │
+  ▼
+run_phase4b1 regimen      precio por trimestre y 2025 contra 2026; no entrena
+  │
+  ▼
+run_phase4b1 seleccion    precios < 2025-07-15 ── grilla ── Spearman (filtro) ── neto MILP (decide)
+  │                       └─> configuraciones_congeladas.json (su huella viaja a todo lo que sigue)
+  ▼
+run_phase4b1 pronosticos  forecasting.learned ──> pronosticos/*.parquet (pronóstico, realizado, residuo)
+  ▼
+run_phase4b1 despacho     StoredForecaster ──> el mismo motor, rainflow único y formato de la Fase 4A
+  ▼
+run_phase4b1 informe      contra results/phase4a/ recortado a los mismos 517 días
+```
+
+* **Protocolo.** Validación walk-forward del 2025-01-15 al 2025-07-14; holdout del 2025-07-15 al 2026-12-13. La
+  etapa `seleccion` corta los precios al leerlos, y un test exige que alterar todo el holdout deje el archivo
+  congelado idéntico byte a byte. Cada barra y desfase elige lo suyo; el modelo puntual que pasa a las
+  ablaciones es uno solo.
+* **Regla** (`backtest.model_selection`): se descartan las configuraciones que ordenan las horas del día
+  significativamente peor que la mejor (Spearman diario, HAC 14, 5 %) y entre las demás gana la de mayor neto. El
+  Spearman tiene poco ruido pero no ve la amplitud: un pronóstico que exagera los diferenciales ordena bien y
+  pierde dinero en desgaste.
+* **Brecha** (`forecasting.features`): días entre el objetivo y el último utilizable. `d` y `d+1` tienen modelos
+  distintos porque su brecha es distinta. Con 24 h de desfase ningún dato de `d-1` entra, ni siquiera la hora que
+  queda visible al día siguiente de un día de 25 horas.
+
+  | Desfase | Objetivo | Días que entran |
+  |---|---|---|
+  | 0 h | `d` | `d-1, d-2, d-3, d-7` |
+  | 0 h | `d+1` | `d-1, d-2, d-3, d-6, d-7` |
+  | 24 h | `d` | `d-2, d-3, d-4, d-7, d-8` |
+  | 24 h | `d+1` | `d-2, d-3, d-4, d-6, d-7` |
+
+* **LEAR:** un Lasso por hora con el perfil horario completo de esos días, resúmenes diarios y calendario; la
+  media de los 7 últimos días es opcional en la grilla. Los coeficientes se recalibran cada día y la penalización se
+  elige cada lunes, por BIC o validación cruzada en 5 bloques contiguos.
+* **LightGBM:** un solo modelo para todas las horas, con la hora como categoría. Se recalibra cada semana.
+* **Recalibración sin estado:** un ajuste usa lo que era utilizable en su fecha programada. El pronóstico de un día no
+  depende de dónde comenzó el recorrido, por lo que se calcula por tramos y en paralelo.
+* **Transformación:** precio crudo, o `asinh(p / escala)` con la MAD de la ventana de ajuste. La vuelta puede ser
+  `sinh` (mediana) o smearing de Duan por hora (esperanza). Todo pronóstico queda entre 0 y el máximo visto.
+* **Ensemble:** promedio 50/50 de ambos, sin pesos ajustados.
+* **15 min nativo:** un modelo por cuarto. LEAR agrega los rezagos de ese mismo cuarto al perfil horario.
+* **Rolling para 4B.2:** `pronosticos/*_20250115_20261213.parquet` trae los residuos desde el 2025-01-15. Los del
+  2025-01-15 al 2025-07-14 son causales, pero sirvieron para elegir la configuración: pueden ser algo optimistas.
+* **Bordes del holdout:** los modelos nuevos parten el 2025-07-15 con el SoC inicial del repo y terminan con el
+  mismo; los baselines vienen corriendo desde 2024 y siguen una semana más. Con `sma_7d` y el techo corridos
+  exactamente en los 517 días, eso mueve el neto a lo más 0,12 mil USD/MW-año.
+* `scikit-learn` y `lightgbm` son la dependencia opcional `ml`. Los feriados son una lista fija verificada
+  (`forecasting.holidays_cl`) que hay que extender para pronosticar después de 2026.
+
 ## Garantía anti look-ahead
 
 * **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
@@ -202,6 +260,8 @@ corrida, si alguna usó otros precios o parámetros, o si su serie diaria no sum
   ventanas que terminan en `t-1`.
 * `tests/test_walk_forward.py` perturba todos los precios no publicados (×100 + 500), también en los
   5 días con cambio de hora, y exige que pronóstico y despacho no cambien.
+  `tests/test_phase4b1_forecasting.py` hace lo mismo con LEAR y LightGBM, bit a bit, e incluso entregándoles la
+  serie completa sin truncar.
   `scripts/run_phase4a_mutations.py` inyecta fallas deliberadas (fugas, drift, contabilidad) y exige
   que la suite las detecte todas.
 
@@ -216,4 +276,6 @@ corrida, si alguna usó otros precios o parámetros, o si su serie diaria no sum
 | 3 | `battery/rainflow.py`, `optimization` (degradación PWL y oráculo MILP), `scripts/run_oracle_benchmark.py` | **Completada** |
 | 4A | `forecasting` (persistencias y medias por slot), `backtest` (motor, liquidación, métricas), `optimization/day_ahead.py`, `scripts/run_phase4a_baselines.py`; incluye los baselines de percentiles | **Completada** |
 | 4A.5 | `backtest/inference.py`, `backtest/diagnostics.py`, `scripts/analyze_phase4a_diagnostics.py` | **Completada** |
-| 4B | `forecasting` probabilístico + MPC estocástico | Pendiente |
+| 4B.1 | `forecasting` (`features`, `transforms`, `lear`, `boosting`, `learned`, `holidays_cl`), `backtest` (`forecast_store`, `model_selection`), `scripts/run_phase4b1.py` | **Completada** |
+| 4B.2 | Escenarios y despacho estocástico con CVaR | Pendiente |
+| 4B.3 | MPC intradiario | Pendiente |

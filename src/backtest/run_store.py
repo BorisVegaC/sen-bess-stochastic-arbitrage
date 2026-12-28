@@ -34,6 +34,7 @@ from backtest.baseline_runs import (
 )
 from backtest.metrics import against_oracle, subhourly_premium
 from data.atomic_io import json_writer, write_files_atomically
+from forecasting.interface import PriceForecaster
 
 TRACKS: Final[Tuple[str, ...]] = tuple(dict.fromkeys(BASELINES.values()))
 _RESOLUTION_ORDER: Final[List[str]] = [name for names in RESOLUTIONS.values() for name in names]
@@ -93,19 +94,24 @@ def save_run(folder: Path, stem: str, run: SettledRun) -> None:
 
 
 def run_and_save(
-    spec: RunSpec, quarter: pd.DataFrame, hourly: pd.DataFrame, folder: Path, stems: Mapping[str, str]
+    spec: RunSpec,
+    quarter: pd.DataFrame,
+    hourly: pd.DataFrame,
+    folder: Path,
+    stems: Mapping[str, str],
+    forecaster: Optional[PriceForecaster] = None,
 ) -> Dict[str, Any]:
     """Ejecuta una tarea y guarda sus corridas apenas termina (apta para un proceso hijo).
 
     Args:
-        spec, quarter, hourly: Ver ``run_baseline``.
+        spec, quarter, hourly, forecaster: Ver ``run_baseline``.
         folder: Carpeta de resultados.
         stems: Resolución de liquidación -> nombre base.
 
     Returns:
         El informe de la corrida a la resolución de decisión.
     """
-    runs = run_baseline(spec, quarter, hourly)
+    runs = run_baseline(spec, quarter, hourly, forecaster)
     for resolution, run in runs.items():
         save_run(folder, stems[resolution], run)
     return runs[spec.freq].report

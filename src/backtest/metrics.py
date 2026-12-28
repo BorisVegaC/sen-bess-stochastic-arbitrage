@@ -17,6 +17,7 @@ from typing import Any, Dict, Final, Optional
 import numpy as np
 import pandas as pd
 
+from backtest.inference import correlation, correlation_moments
 from backtest.settlement import RECONCILIATION_TOL_USD, Settlement, soc_path
 from data.schema import CMG_COLUMN, HOUR
 from physics.battery import BatteryBESS
@@ -38,6 +39,25 @@ def forecast_errors(actual: np.ndarray, forecast: np.ndarray) -> Dict[str, Optio
         "rmse": float(np.sqrt(np.mean(error**2))),
         "wape": _ratio(float(error.sum()), float(np.abs(actual).sum())),
     }
+
+
+def daily_rank_correlation(actual: np.ndarray, forecast: np.ndarray, day: np.ndarray) -> np.ndarray:
+    """Correlación de Spearman entre pronóstico y realizado dentro de cada día: si ordena bien sus horas.
+
+    Args:
+        actual, forecast: Un valor por intervalo.
+        day: Día de cada intervalo, en orden.
+
+    Returns:
+        Un valor por día: NaN si el precio fue constante (no había orden que acertar) y 0 si el constante es el
+        pronóstico.
+    """
+    number, days = pd.factorize(day)
+    frame = pd.DataFrame({"actual": np.asarray(actual), "forecast": np.asarray(forecast)}).groupby(number)
+    rank_actual, rank_forecast = (frame.rank()[name].to_numpy() for name in ("actual", "forecast"))
+    value = correlation(correlation_moments(rank_actual, rank_forecast, number, len(days)))
+    unranked = (frame["forecast"].nunique() == 1) & (frame["actual"].nunique() > 1)
+    return np.where(unranked.to_numpy(), 0.0, value)
 
 
 def max_drawdown(pnl: np.ndarray) -> float:

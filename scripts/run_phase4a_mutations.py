@@ -1,11 +1,11 @@
-"""Prueba por mutaciones de la Fase 4A: inyecta fallas deliberadas y exige que la suite las detecte.
+"""Prueba por mutaciones de las Fases 4A y 4B.1: inyecta fallas deliberadas y exige que la suite las detecte.
 
 Uso, desde la raíz del repo::
 
     python scripts/run_phase4a_mutations.py [--jobs 6] [--only TEXTO ...]
 
 Cada falla se aplica sobre una copia temporal del repo, nunca sobre el original,
-y ahí se corre la suite de la Fase 4A hasta el primer test que falle. Cuenta como
+y ahí se corre la suite de esas fases hasta el primer test que falle. Cuenta como
 detectada solo si falla un test: un mutante que no se puede importar es un error
 de esta herramienta, no un acierto. La copia sin mutar debe pasar completa.
 """
@@ -42,13 +42,29 @@ CLI: Final[str] = "scripts/run_phase4a_baselines.py"
 INFERENCE: Final[str] = "src/backtest/inference.py"
 DIAGNOSTICS: Final[str] = "src/backtest/diagnostics.py"
 ANALYSIS: Final[str] = "scripts/analyze_phase4a_diagnostics.py"
+FEATURES: Final[str] = "src/forecasting/features.py"
+TRANSFORMS: Final[str] = "src/forecasting/transforms.py"
+HOLIDAYS: Final[str] = "src/forecasting/holidays_cl.py"
+LASSO: Final[str] = "src/forecasting/lear.py"
+LEARNED: Final[str] = "src/forecasting/learned.py"
+FORECASTS: Final[str] = "src/backtest/forecast_store.py"
+SELECTION: Final[str] = "src/backtest/model_selection.py"
+MILP: Final[str] = "src/optimization/oracle_milp.py"
+PIPELINE_CLI: Final[str] = "scripts/run_phase4b1.py"
+REPORT: Final[str] = "scripts/analyze_phase4b1.py"
+REGIME: Final[str] = "scripts/analyze_phase4b1_regime.py"
 
 FORECASTING: Final[str] = "tests/test_forecasting.py"
 WALK_FORWARD: Final[str] = "tests/test_walk_forward.py"
 SETTLING: Final[str] = "tests/test_settlement.py"
 COMMAND_LINE: Final[str] = "tests/test_phase4a_cli.py"
 STATISTICS: Final[str] = "tests/test_phase4a_diagnostics.py"
-SUITE: Final[Tuple[str, ...]] = (FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS)
+LEARNING: Final[str] = "tests/test_phase4b1_forecasting.py"
+EVALUATION: Final[str] = "tests/test_phase4b1_evaluation.py"
+PIPELINE: Final[str] = "tests/test_phase4b1_cli.py"
+SUITE: Final[Tuple[str, ...]] = (
+    FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS, LEARNING, EVALUATION, PIPELINE
+)
 
 
 class Mutant(NamedTuple):
@@ -224,6 +240,63 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
         'hours = tables[required[0]][["n_intervals"]] * 0.0 + 24.0')),
     _m("prima de 15 min con signo invertido", STATISTICS,
        (ANALYSIS, "premium = take(fine, [span]) - base", "premium = base - take(fine, [span])")),
+    # --- LEAR y LightGBM (4B.1)
+    _m("con 24 h de desfase el modelo usa d-1", LEARNING,
+       (FEATURES, "return 1 + math.ceil(info_lag_hours / HOURS)", "return 1")),
+    _m("el objetivo entra como su propio rezago", LEARNING,
+       (FEATURES, "sorted({gap, gap + 1, gap + 2,", "sorted({gap - 1, gap + 1, gap + 2,")),
+    _m("d+1 usa la brecha de d", LEARNING,
+       (LEARNED, "gap = position - (len(published.prices.filled) - 1)", "gap = self._gap")),
+    _m("el ajuste semanal ve datos posteriores al lunes", LEARNING,
+       (LEARNED, "self._models.refresh(self._as_of(history_df, refit_day(day, every)))",
+        "self._models.refresh(self._as_of(history_df, day))")),
+    _m("la otra barra es la misma barra", LEARNING,
+       (LEARNED, "daily_prices(history_df, last, CROSS_COLUMN)", "daily_prices(history_df, last)")),
+    _m("días posicionales tras el cambio de hora", LEARNING,
+       (FEATURES, "observed[rows[keep], codes[keep] // minutes]",
+        "observed[rows[keep], np.arange(keep.sum()) % observed.shape[1]]")),
+    _m("hora faltante rellenada con cero", LEARNING,
+       (FEATURES, "pd.DataFrame(observed).ffill().to_numpy()", "np.nan_to_num(observed)")),
+    _m("smearing que promedia antes de invertir", LEARNING, (
+        TRANSFORMS, "np.nanmean(self.inverse(np.asarray(predicted) + np.asarray(residuals)), axis=0)",
+        "self.inverse(np.asarray(predicted) + np.nanmean(residuals, axis=0))")),
+    _m("inversa ingenua rotulada como Duan", LEARNING,
+       (LEARNED, 'smearing = self._config.transform == "asinh+duan"', "smearing = False")),
+    _m("BIC sin castigo por variable", LEARNING, (LASSO, "+ np.log(n) * (path != 0.0)", "+ 0.0 * (path != 0.0)")),
+    _m("validación cruzada que evalúa lo ajustado", LEARNING,
+       (LASSO, "score += ((values[begin:end, None] - held @ path) ** 2).sum(axis=0)",
+        "score += ((values[kept, None] - design[kept] @ path) ** 2).sum(axis=0)")),
+    _m("18 de septiembre no es feriado", LEARNING,
+       (HOLIDAYS, '2024: "07-16 08-15 09-18', '2024: "07-16 08-15 09-17')),
+    _m("se ejecuta el pronóstico de d+1", EVALUATION,
+       (FORECASTS, 'table[table["horizon_day"] == 0]', 'table[table["horizon_day"] == 1]')),
+    _m("residuo con signo invertido", EVALUATION,
+       (FORECASTS, "RESIDUAL: actual - forecast", "RESIDUAL: forecast - actual")),
+    _m("huella que no mira el pronóstico", EVALUATION,
+       (FORECASTS, "    digest.update(table[FORECAST].to_numpy(dtype=np.float64).tobytes())\n", "")),
+    _m("despacho horario corrido un cuarto", EVALUATION,
+       (MILP, "return np.repeat(np.asarray(power_mw, dtype=np.float64), 4)",
+        "return np.roll(np.repeat(np.asarray(power_mw, dtype=np.float64), 4), 1)")),
+    _m("Spearman de un pronóstico plano como dato faltante", EVALUATION,
+       (METRICS, "np.where(unranked.to_numpy(), 0.0, value)", "value")),
+    _m("el filtro de orden no descarta a nadie", EVALUATION,
+       (SELECTION, "or test.p_value >= REJECTION_LEVEL", "or True")),
+    _m("se elige por orden y no por neto", EVALUATION,
+       (SELECTION, "net.sum(axis=0), -np.inf", "np.nanmean(skill, axis=0), -np.inf")),
+    _m("2026 comparado consigo mismo", EVALUATION,
+       (REGIME, "sampler(years[year])) for year in (2025, 2026))", "sampler(years[year])) for year in (2026, 2026))")),
+    _m("la selección recibe el holdout", PIPELINE,
+       (PIPELINE_CLI, "cells = load_markets(args, VALIDATION[1])", "cells = load_markets(args, HOLDOUT[1])")),
+    _m("ensemble que ignora a LightGBM", PIPELINE,
+       (PIPELINE_CLI, "[FORECAST] for path in sources]", "[FORECAST] for path in sources[:1]]")),
+    _m("la configuración congelada no llega al pronóstico", PIPELINE,
+       (PIPELINE_CLI, 'markets.items()}, "frozen_sha256": frozen.sha256,', "markets.items()},"),
+       (PIPELINE_CLI, '"config": job.config and config_to_dict(job.config),', "")),
+    _m("captura sobre el ingreso del techo", PIPELINE,
+       (REPORT, "quotient(100.0 * own[NET], top[NET])", "quotient(100.0 * own[NET], top[GROSS])")),
+    _m("baselines recortados a otros días", PIPELINE,
+       (REPORT, 'pd.read_parquet(files.daily).set_index("date"), *HOLDOUT)',
+        'pd.read_parquet(files.daily).set_index("date").shift(1, fill_value=0.0), *HOLDOUT)')),
 )
 
 

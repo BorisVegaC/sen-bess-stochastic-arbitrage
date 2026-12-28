@@ -129,7 +129,7 @@ DAILY_COLUMNS: Final[Tuple[str, ...]] = (
 NET, GROSS, WEAR, ENERGY, EFC, SOC_START, SOC_END = DAILY_COLUMNS
 
 
-def _index_reports(folder: Path) -> Dict[RunKey, Tuple[RunFiles, Dict[str, Any]]]:
+def index_reports(folder: Path) -> Dict[RunKey, Tuple[RunFiles, Dict[str, Any]]]:
     """Corridas de la carpeta según sus parámetros, no según el nombre del archivo."""
     found: Dict[RunKey, Tuple[RunFiles, Dict[str, Any]]] = {}
     for path in sorted(folder.glob("*.json")):
@@ -148,7 +148,7 @@ def load_runs(folder: Path) -> Tuple[Runs, Market]:
     Raises:
         ValueError: Falta una corrida, o alguna usó otros precios o parámetros, o no concilia con su resumen.
     """
-    found = _index_reports(folder)
+    found = index_reports(folder)
     required: List[RunKey] = list(product(NODES, RREPS, LAGS, (FINE, "1h", HELD), BASELINES))
     missing = [key for key in required if key not in found]
     if missing:
