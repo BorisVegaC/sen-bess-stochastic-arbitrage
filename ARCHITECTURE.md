@@ -1,8 +1,8 @@
 # ARCHITECTURE — sen-bess-stochastic-arbitrage
 
 Motor cuantitativo para evaluar estrategias de arbitraje de energía con BESS en el
-Sistema Eléctrico Nacional (SEN) de Chile, usando costos marginales (CMg) horarios
-del Coordinador Eléctrico Nacional (CEN).
+Sistema Eléctrico Nacional (SEN) de Chile, usando costos marginales (CMg) de 15 minutos
+del Coordinador Eléctrico Nacional (CEN). El resumen y los resultados están en `README.md`.
 
 ## Reglas de ingeniería
 
@@ -16,6 +16,8 @@ del Coordinador Eléctrico Nacional (CEN).
 
 ```
 sen-bess-stochastic-arbitrage/
+├── configs/            # supuestos financieros y regulatorios de la Fase 5, con unidad, estado y fuente
+├── docs/figures/       # las cinco figuras del README; lo único que se publica de results/
 ├── data/
 │   ├── raw/            # CMg crudos del CEN (CSV/XLSX), inmutables
 │   └── processed/      # series horarias limpias en .parquet
@@ -26,12 +28,13 @@ sen-bess-stochastic-arbitrage/
 │   ├── forecasting/    # pronósticos de CMg: por slot local (4A), LEAR y LightGBM (4B.1), escenarios (4B.2),
 │   │                   #   nowcast intradiario (4B.3)
 │   ├── optimization/   # Oráculo MILP, planificador day-ahead con CVaR y horizonte móvil a 15 min
-│   └── backtest/       # motor walk-forward causal, liquidación, métricas, corridas guardadas e inferencia
+│   ├── backtest/       # motor walk-forward causal, liquidación, métricas, corridas guardadas e inferencia
+│   └── finance/        # supuestos, perfiles observados, plan de la batería, flujos de caja y riesgo (5)
 ├── scripts/            # línea de comandos: fetch_sample, download_history, run_oracle_benchmark,
 │                       #   run_phase4a_baselines, run_phase4a_mutations, analyze_phase4a_diagnostics
 │                       #   (dibuja con phase4a_figures), run_phase4b1 (usa analyze_phase4b1,
-│                       #   analyze_phase4b1_regime y phase4b1_figures), run_phase4b2 y run_phase4b3 (cada uno
-│                       #   con su analyze_* y su *_figures)
+│                       #   analyze_phase4b1_regime y phase4b1_figures), run_phase4b2, run_phase4b3 y
+│                       #   run_phase5 (cada uno con su analyze_* y su *_figures)
 └── tests/              # suite pytest
 ```
 
@@ -61,6 +64,9 @@ src/physics.BatteryBESS   (step / check_constraints / ciclos / degradación)
 src/backtest
   walk-forward: en cada decisión -> historia publicada -> pronóstico -> plan -> battery.step
   -> ledger (ingresos, costo degradación, ciclos) -> métricas financieras
+      │   series diarias guardadas
+      ▼
+src/finance               (con configs/phase5_finance.yaml -> flujo de caja, VPN, TIR y riesgo)
 ```
 
 ## Contratos entre módulos
@@ -72,6 +78,7 @@ src/backtest
 | `forecasting` | instante de decisión, horizonte e historia ya truncada | un CMg por intervalo (4A, 4B.1); 100 trayectorias equiprobables del día (4B.2) |
 | `optimization` | pronóstico (o CMg real en el oráculo), estado de `BatteryBESS` | plan de potencias; solo se ejecuta el tramo hasta la próxima decisión |
 | `backtest` | serie procesada, estrategia, batería | despacho, ledger por intervalo y por día, métricas (neto, ciclos, % del oráculo, drawdown) |
+| `finance` | series diarias guardadas, supuestos en YAML | flujo de caja anual, VPN, TIR, puntos de equilibrio, tornado y simulación |
 
 ## Ingesta API v4 (15 min)
 
@@ -363,6 +370,55 @@ run_phase4b3 informe     latencia, prima sub-horaria, EVPI, desgaste y riesgo-re
 * **Riesgo-retorno entre barras:** neto medio diario por dólar de CVaR 90 % perdido, o de desviación estándar. Es
   infinito donde el peor 10 % de los días gana dinero.
 
+## Evaluación financiera (Fase 5)
+
+```
+configs/phase5_finance.yaml   supuestos: unidad, estado (verificado | derivado | escenario) y fuente
+results/phase4b1, phase4b3    lo observado: ingreso bruto, vida consumida y energía de cada día
+  │
+  ▼
+finance.profiles      anualiza cada régimen con sus propias horas; recorta la ventaja del MPC (haircut)
+finance.battery_plan  capacidad de cada año, reemplazo completo o ampliación modular, vida que sobra al final
+finance.cashflow      flujo de caja libre real ──> VPN, TIR, payback, inversión y pago por potencia de equilibrio
+finance.risk          tornado, Monte Carlo con los trimestres observados y liquidez
+  ▼
+run_phase5 evaluacion | figuras | portada
+```
+
+* **Sin doble conteo.** Al flujo entra el ingreso **bruto** y salen las baterías cuando se compran. El desgaste a
+  `R_rep` es el costo de oportunidad con que decide el despacho, no una salida de caja, y `Operation` ni siquiera lo
+  trae. Con tasa cero y sin impuestos, calendario ni otros costos, el VPN es exactamente los años por (bruto -
+  desgaste): se comprueba en cada corrida (`f01_conciliacion`, residuo menor a 1e-8 USD).
+* **Una sola duración.** Toda conversión entre USD/kWh y USD/kW usa `capacity_mwh / power_max_mw`. Si el CAPEX del YAML
+  es para otra duración, la carga falla. La CNE informa el costo de 4 h; si se refiere a horas de inyección, a esta
+  batería le corresponderían unos 640 USD/kW en vez de 722, así que la base es conservadora.
+* **Horas que se pagan.** El DS 70 reconoce potencia según las horas que la batería puede **inyectar**. Con SoC entre
+  10 % y 95 % y eficiencia de descarga de 0,95 son 3,23 h, no las 4 h nominales: 88 % en vez de 98 %. El reconocimiento
+  baja además con la capacidad perdida.
+* **Pago por potencia:** precio de nudo × reconocimiento × disponibilidad × ajuste a la demanda de punta. Da unos 3,9
+  USD/kW-mes por kW **instalado**, contra 8,4 del precio de nudo. Usar el precio completo duplicaría ese ingreso.
+* **Regímenes.** `517d` es la base; `2025S2+2026S1` quita el último semestre; `2026S2` es solo sensibilidad y la carga
+  lo rechaza como caso central. Su efecto es opuesto en cada barra: casi duplica el ingreso de P.MONTT y reduce a cerca
+  de la mitad el de CRUCERO. Quitarlo es prudente para la primera, no para la segunda.
+* **Reposición.** `bullet` compra otra batería al cruzar `soh_min`; `modular` agrega módulos cada tres años, y cada
+  camada envejece por su cuenta. El primero es el coherente con `R_rep`; el segundo suma entre 0,9 y 1,2 millones de
+  USD.
+* **Coherencia con `R_rep`** (`f08_desgaste_y_reposicion`). Solo se despachó con 100k y con 300k. Con reemplazo completo
+  conviene el primero si reponer cuesta 100 USD/kWh y el segundo si cuesta 300. Con ampliación modular 100k rinde más
+  con ambos costos, en las dos barras y con todas las estrategias: un módulo gastado sigue sirviendo, así que el desgaste
+  cuesta menos de lo que supone `R_rep`. Eso vale mientras los módulos se usen hasta cerca de 60 % de su capacidad: con
+  `soh_retiro_modulo` en 0,75 y reposición a 300 USD/kWh, 300k rinde más en seis de los ocho casos.
+* **Impuesto.** Primera categoría sobre EBITDA menos depreciación lineal a 10 años: 24 % en 2028 y 23 % desde 2029. El
+  proyecto tributa solo. Sus pérdidas se arrastran sin plazo ni tope, en términos reales porque la ley las reajusta, pero
+  no se devuelven ni rebajan otras utilidades del dueño, y la que quede al final se pierde. Por eso el mismo pago por
+  potencia suma menos al VPN donde el arbitraje ya cubre la depreciación: en P.MONTT, 3,6 millones de USD con el
+  `ensemble` y 2,9 con el MPC a 15 min.
+* **Monte Carlo.** `simple` sortea cada trimestre futuro entre los seis observados; en 60 sorteos lo bueno y lo malo se
+  compensan. `doble` sortea antes qué seis trimestres son los de cada trayectoria, y agrega la duda de haber visto solo
+  seis. El segundo es el que se cita.
+* **Límites.** Precios constantes en términos reales, proyecto sin deuda, sin efecto de la batería sobre el CMg y con
+  autodespacho. El valor de la telemetría hereda el supuesto de la Fase 4B.3: el precio en línea es el definitivo.
+
 ## Garantía anti look-ahead
 
 * **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
@@ -399,3 +455,4 @@ run_phase4b3 informe     latencia, prima sub-horaria, EVPI, desgaste y riesgo-re
 | 4B.1 | `forecasting` (`features`, `transforms`, `lear`, `boosting`, `learned`, `holidays_cl`), `backtest` (`forecast_store`, `model_selection`), `scripts/run_phase4b1.py` | **Completada** |
 | 4B.2 | `forecasting` (`quantiles`, `scenarios`), `optimization` (CVaR en `dispatch_problem`, `backends` y `day_ahead`), `backtest` (`scenario_store`, `scenario_selection`, `scenario_diagnostics`, `probabilistic`, `risk`), `scripts/run_phase4b2.py` | **Completada** |
 | 4B.3 | `forecasting` (`intraday`, `nowcast`, `intraday_scenarios`), `optimization/receding.py`, `backtest` (`intraday_runs`, `intraday_selection`, cadencias y políticas intradiarias), `scripts/run_phase4b3.py` | **Completada** |
+| 5 | `finance` (`assumptions`, `profiles`, `battery_plan`, `cashflow`, `risk`), `configs/phase5_finance.yaml`, `scripts/run_phase5.py`, `README.md` | **Completada** |

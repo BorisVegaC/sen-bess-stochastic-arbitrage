@@ -1,0 +1,288 @@
+# Supuestos de la Fase 5: evaluación financiera de un BESS en el Sistema Eléctrico Nacional (SEN).
+#
+# Editar aquí y volver a correr:  python scripts/run_phase5.py
+#
+# Campos de cada parámetro
+#   valor   lo que usa el caso base
+#   rango   [bajo, alto] del tornado
+#   grilla  valores que se comparan entre sí
+#   estado  verificado = leído en la fuente citada, en la fecha indicada
+#           derivado   = cuenta propia sobre una fuente verificada
+#           escenario  = sin valor oficial: es una hipótesis, y por eso lleva rango
+#
+# Lo que NO está aquí, a propósito
+#   * Datos observados (ingreso, ciclos, desgaste): salen de results/phase4b1 y results/phase4b3.
+#   * Física (10 MW, 40 MWh, eficiencia, SoC): sale de src/physics/battery.py. duracion_h solo la controla.
+#
+# Moneda: USD reales de 2026, sin IVA (el del activo fijo es crédito fiscal recuperable).
+
+consultado: 2026-12-28
+
+proyecto:
+  vida_anios:
+    valor: 15
+    grilla: [10, 15, 20]
+    unidad: años
+    estado: verificado
+    fuente: >-
+      NREL/TP-6A40-93281 (jun-2025), p. 12: 15 años, "on the lower end of published values".
+      https://doi.org/10.2172/2583471
+  primer_anio_operacion:
+    valor: 2028
+    unidad: año calendario
+    estado: derivado
+    fuente: CNE, ICTGA 2026, tabla 15 (p. 38), 2 años de construcción para almacenamiento en baterías
+  wacc_real:
+    valor: 0.08
+    rango: [0.06, 0.10]
+    grilla: [0.06, 0.08, 0.10]
+    unidad: fracción anual, real, después de impuestos
+    estado: escenario
+    fuente: Grilla pedida para el estudio. La CNE usa 10 % para la unidad de punta (CNE-24-001, parte 4, p. 23)
+  disponibilidad:
+    valor: 0.98
+    rango: [0.95, 1.0]
+    unidad: fracción del año
+    estado: escenario
+    fuente: Orden de magnitud de una garantía de operación. El backtest supone 100 %
+
+capex:
+  # CNE, Informe de Costos de Tecnologías de Generación y Almacenamiento (ICTGA), mayo de 2026, publicado en junio,
+  # tabla 10, p. 30: BESS de 4 h a 616 / 722 / 879 USD/kW (bajo / promedio / alto); 5 h a 805; 6 h a 935.
+  # https://www.cne.cl/wp-content/uploads/2026/06/ICTGA-2026.pdf
+  # Por kWh nominal: 722 / 4 h = 180,5 USD/kWh. Es la inversión completa; reponer solo batería cuesta menos (106,5).
+  # Separación: cada hora adicional cuesta (935 - 722) / 2 = 106,5 USD/kWh; lo que no depende de las horas es
+  # 722 - 4 x 106,5 = 296 USD/kW. Los casos bajo y alto conservan esa proporción y suman la cifra de la CNE.
+  # La CNE agrupa por horas declaradas. Si son horas de inyección, a esta batería (3,23 h) le corresponderían unos
+  # 296 + 3,23 x 106,5 = 640 USD/kW: usar el costo de 4 h es conservador, y el caso bajo cubre esa lectura.
+  # Contraste: BNEF (09-12-2026) informa 108 USD/kWh llave en mano para 4 h como promedio mundial.
+  # https://about.bnef.com/insights/commodities/energy-storage-costs-2026/
+  estado: derivado
+  duracion_h: 4.0   # control: debe ser capacity_mwh / power_max_mw del modelo físico, o la carga falla
+  casos:
+    bajo: {potencia_usd_kw: 252.0, energia_usd_kwh: 91.0}
+    base: {potencia_usd_kw: 296.0, energia_usd_kwh: 106.5}
+    alto: {potencia_usd_kw: 361.0, energia_usd_kwh: 129.5}
+
+opex:
+  fijo_usd_kw_anio:
+    valor: 10.8
+    rango: [7.2, 14.4]
+    unidad: USD/kW-año
+    estado: derivado
+    fuente: CNE, ICTGA 2026, tabla 14 (p. 37), 1 % a 2 % de la inversión; aquí 1,5 % de 722 USD/kW
+
+bateria:
+  esquema:
+    valor: bullet     # bullet = reemplazo completo al cruzar soh_min; modular = ampliaciones periódicas
+    unidad: "-"
+    estado: escenario
+    fuente: Se informan ambos. bullet es el coherente con el costo de desgaste R_rep que ve el despacho
+  perdida_soh_por_vida:
+    valor: 0.20
+    unidad: fracción de capacidad perdida cuando el daño rainflow acumulado llega a 1
+    estado: escenario
+    fuente: >-
+      Convención de fin de vida al 80 % de la capacidad. Xu et al. (2018) informa 3000 ciclos a 80 % de profundidad
+      sin fijar el umbral
+  degradacion_calendario:
+    valor: 0.010
+    rango: [0.005, 0.020]
+    unidad: fracción de capacidad por año
+    estado: escenario
+    fuente: Sin fuente oficial chilena; reemplazar por la garantía del fabricante
+  soh_min:
+    valor: 0.80
+    rango: [0.80, 0.70]
+    unidad: fracción de capacidad
+    estado: escenario
+    fuente: Igual al fin de vida de la curva de desgaste; las garantías LFP suelen llegar a 70 %
+  anios_finales_sin_reemplazo:
+    valor: 2
+    unidad: años
+    estado: escenario
+    fuente: No se compra una batería nueva para usarla menos de este tiempo
+  ampliacion_cada_anios:
+    valor: 3
+    unidad: años
+    estado: escenario
+    fuente: Solo en el esquema modular
+  soh_retiro_modulo:
+    valor: 0.60
+    unidad: fracción de capacidad
+    estado: escenario
+    fuente: Solo en el esquema modular; bajo este nivel el módulo se retira
+  costo_reposicion_usd_kwh:
+    valor: 106.5
+    rango: [89.0, 130.0]
+    unidad: USD/kWh nominal instalado, a precios de 2026
+    estado: derivado
+    fuente: >-
+      Costo de una hora adicional según CNE (ver capex). Piso: racks a 89 USD/kWh, BNEF, 01-12-2026,
+      https://about.bnef.com/insights/clean-transport/battery-pack-prices-rise-5-to-117-per-kilowatt-hour-as-storage-demand-and-policy-changes-push-up-costs-bloombergnef/
+  baja_anual_costo_reposicion:
+    valor: 0.02
+    rango: [0.0, 0.04]
+    unidad: fracción anual, real
+    estado: derivado
+    fuente: NREL/TP-6A40-93281, p. 7, entre 2024 y 2035 baja 28 % en el caso medio (3 % anual) y sube 2 % en el alto
+  elasticidad_ingreso_soh:
+    valor: 1.0
+    rango: [0.5, 1.0]
+    unidad: "% de ingreso perdido por cada % de capacidad perdida"
+    estado: escenario
+    fuente: Conservador. El ingreso es cóncavo en la energía, así que la pérdida real es a lo más proporcional
+  realizacion_valor_residual:
+    valor: 0.5
+    rango: [0.0, 1.0]
+    unidad: fracción del valor de la vida remanente que se recupera al vender
+    estado: escenario
+    fuente: Sin mercado secundario observable
+  vida_equipos_potencia:
+    valor: 20
+    unidad: años
+    estado: escenario
+    fuente: Inversores, transformador y obras; solo afecta el valor residual
+
+potencia:
+  # Pago por potencia de suficiencia = precio de nudo x reconocimiento por horas x disponibilidad x ajuste a la demanda.
+  precio_nudo_clp_kw_mes:
+    valor: {P.MONTT: 8410.23, CRUCERO: 8315.89}
+    unidad: CLP por kW-mes de potencia de suficiencia definitiva
+    estado: verificado
+    fuente: >-
+      Decreto 16T de 2026, Ministerio de Energía, Diario Oficial 10-12-2026, art. primero, numeral 1.1, "Precio Nudo de
+      la Potencia de punta" (Puerto Montt, p. 4; Crucero, p. 3), vigente desde el 01-10-2026. A 1000 CLP/USD son 8,41 y
+      8,32 USD/kW-mes.
+      https://www.diariooficial.interior.gob.cl/publicaciones/2026/12/10/44620/01/2913370.pdf
+  tipo_cambio_clp_usd:
+    valor: 1000.0
+    unidad: CLP/USD
+    estado: derivado
+    fuente: >-
+      SII, dólar observado, promedios de octubre, noviembre y diciembre de 2026, este último hasta el día 24 (982,28;
+      999,24; 1022,99): 1001,5, redondeado. https://www.sii.cl/valores_y_fechas/dolar/dolar2026.htm
+  reconocimiento:
+    valor: {1: 0.36, 2: 0.65, 3: 0.85, 4: 0.98, 5: 1.0}   # bajo 1 h: 0 %; entre horas, interpolación lineal
+    unidad: fracción de la potencia máxima según las horas que puede inyectar a la red
+    estado: verificado
+    fuente: >-
+      Decreto 70 de 2023, Ministerio de Energía, Diario Oficial 05-06-2024, art. primero transitorio (p. 13). A las
+      3,23 h que inyecta esta batería les corresponde 85 % + 0,23 x (98 % - 85 %) = 88 %.
+      https://energia.gob.cl/sites/default/files/dec_70_2023.pdf
+  fin_regimen_transitorio:
+    valor: 2034-06-30
+    unidad: fecha
+    estado: verificado
+    fuente: El mismo artículo, 10 años desde el primer día del mes siguiente a la publicación
+  factor_despues_del_regimen:
+    valor: 1.0
+    rango: [0.5, 1.0]
+    unidad: fracción del reconocimiento transitorio que se conserva después de 2034
+    estado: escenario
+    fuente: Desde entonces rige el art. 37 (aporte a la curva de carga), que depende del parque futuro
+  factor_disponibilidad:
+    valor: 0.95
+    rango: [0.90, 0.98]
+    unidad: (1 - mantenimiento) x (1 - consumos propios) x (1 - indisponibilidad forzada)
+    estado: escenario
+    fuente: La fórmula es del DS 62 y CNE-24-001, parte 4 (p. 22); el valor para un BESS nuevo es supuesto
+  ajuste_demanda:
+    valor: 0.5487
+    rango: [0.43, 0.60]
+    unidad: demanda de punta / suma de potencias preliminares
+    estado: verificado
+    fuente: >-
+      Estudio CNE-24-001 de Kas Ingeniería y Krea Energía para la CNE, informe final, parte 4 (26-06-2025), p. 23:
+      54,87 % según el cálculo preliminar 2025 del Coordinador. Cambia cada año con la demanda y el parque.
+      https://www.cne.cl/wp-content/uploads/2025/09/Informe-Final-Parte-4.pdf
+      El piso refleja la baja de 22 % entre 2024 y 2029 que proyecta Systep (mar-2026, p. 4).
+      https://systep-storage.sfo3.digitaloceanspaces.com/uploads/2026/04/202603_Systep_Reporte_Sector_Electrico.pdf
+  pago_efectivo_usd_kw_mes:
+    grilla: [0, 4, 8, 12, 16]
+    unidad: USD por kW-mes de potencia instalada, ya con todos los descuentos
+    estado: escenario
+    fuente: Grilla pedida para el estudio
+
+red:
+  cargo_retiro_usd_mwh:
+    valor: 0.0
+    rango: [0.0, 5.0]
+    unidad: USD por MWh retirado para cargar
+    estado: verificado
+    fuente: >-
+      Ley General de Servicios Eléctricos, art. 225, letra ae), sistema de almacenamiento: los retiros para almacenar
+      "no estarán sujetos a los cargos asociados a clientes finales". Texto vigente desde el 31-07-2026.
+      https://www.bcn.cl/leychile/navegar?idNorma=258171&idParte=8721908
+  perdidas_adicionales:
+    valor: 0.0
+    rango: [0.0, 0.02]
+    unidad: fracción del ingreso
+    estado: escenario
+    fuente: El CMg ya es el de la barra y la eficiencia de 90,25 % incluye la conversión. La CNE informa 89 % en promedio
+
+impuestos:
+  primera_categoria:
+    valor: {2027: 0.255, 2028: 0.24, 2029: 0.23}   # cada tasa rige desde ese año
+    rango: [0.20, 0.27]
+    unidad: fracción de la utilidad
+    estado: verificado
+    fuente: >-
+      Ley 21.850, Diario Oficial 17-10-2026, art. sexto transitorio: 27 % para las rentas de 2026, 25,5 % para las
+      de 2027, 24 % para las de 2028 y 23 % desde 2029, la tasa que su art. 8 N° 3 fija en el art. 20 de la Ley de la
+      Renta.
+      https://www.bcn.cl/leychile/navegar?idNorma=1229250&idParte=10613960
+  vida_util_tributaria:
+    valor: 10
+    rango: [10, 3]
+    unidad: años, lineal
+    estado: derivado
+    fuente: >-
+      SII, Resolución Exenta 43 del 26-12-2002, empresas eléctricas, "Equipos de generación y eléctricos utilizados
+      en la generación": 10 años, 3 con depreciación acelerada. No hay una partida para baterías.
+      https://www.sii.cl/pagina/valores/bienes/tabla_vida_enero.htm
+  arrastre_de_perdidas:
+    valor: true   # true: rebajan utilidades futuras del proyecto. false: se pierden. Nunca hay devolución inmediata
+    unidad: "-"
+    estado: verificado
+    fuente: >-
+      Ley de la Renta, art. 31 N° 3, texto vigente desde el 01-11-2026: se imputan "al ejercicio inmediatamente
+      siguiente y así sucesivamente", reajustadas por IPC, sin plazo ni tope. El modelo supone que el proyecto tributa
+      solo: sus pérdidas no rebajan otras utilidades del dueño, y la que quede sin usar al final se pierde.
+      https://www.bcn.cl/leychile/navegar?idNorma=6368&idParte=8656061
+
+mercado:
+  erosion_anual_arbitraje:
+    valor: 0.0
+    rango: [0.0, 0.03]
+    unidad: fracción anual que cae el ingreso por arbitraje
+    estado: escenario
+    fuente: >-
+      En California el ingreso de las baterías bajó de 71 a 36 USD/MWh entre 2022 y 2024 (CAISO, citado por Systep,
+      mar-2026, p. 4).
+      https://systep-storage.sfo3.digitaloceanspaces.com/uploads/2026/04/202603_Systep_Reporte_Sector_Electrico.pdf
+
+telemetria:
+  haircut:
+    valor: 0.5
+    rango: [0.0, 1.0]
+    grilla: [0.0, 0.5, 1.0]
+    unidad: fracción de la ventaja MPC - ensemble que no se materializa
+    estado: escenario
+    fuente: El backtest usa el CMg definitivo como si fuera el que se ve en línea
+  tamanos_mw:
+    grilla: [10, 50]
+    unidad: MW
+    estado: escenario
+    fuente: Escala lineal, sin efecto de la batería sobre el precio
+
+montecarlo:
+  trayectorias: 10000
+  semilla: 20240812
+
+# Caso central del tornado y del mapa de viabilidad.
+caso_central:
+  regimen: 517d            # 517d | 2025S2+2026S1. 2026S2 se rechaza: solo sirve como sensibilidad
+  r_rep_usd_mwh: 100000    # desgaste que vio el despacho [USD por MWh nominal]
+  capex: base
+  estrategia: mpc_15min    # con el haircut de arriba

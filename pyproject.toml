@@ -1,7 +1,8 @@
 [project]
 name = "sen-bess-stochastic-arbitrage"
-version = "0.1.0"
-description = "Motor cuantitativo de arbitraje BESS con CMg horarios del SEN (Chile)."
+version = "1.0.0"
+description = "Arbitraje con baterías en el SEN de Chile: despacho causal con CMg de 15 minutos y evaluación financiera."
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "numpy",
@@ -13,11 +14,12 @@ dependencies = [
     "scipy",
     "requests",
     "python-dotenv",
+    "pyyaml",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest", "mypy", "types-requests"]
-figures = ["matplotlib"]
+figures = ["matplotlib", "pillow"]
 ml = ["scikit-learn>=1.6", "lightgbm>=4.5"]
 
 [tool.pytest.ini_options]
@@ -30,5 +32,5 @@ mypy_path = "src"
 untyped_calls_exclude = ["highspy"]
 
 [[tool.mypy.overrides]]
-module = ["pyomo.*", "scipy.*", "highspy.*", "sklearn.*", "lightgbm.*", "threadpoolctl.*"]
+module = ["pyomo.*", "scipy.*", "highspy.*", "sklearn.*", "lightgbm.*", "threadpoolctl.*", "yaml.*"]
 ignore_missing_imports = true

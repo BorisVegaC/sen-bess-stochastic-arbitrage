@@ -1,4 +1,4 @@
-"""Prueba por mutaciones de las Fases 4A y 4B: inyecta fallas deliberadas y exige que la suite las detecte.
+"""Prueba por mutaciones de las Fases 4A a 5: inyecta fallas deliberadas y exige que la suite las detecte.
 
 Uso, desde la raíz del repo::
 
@@ -71,6 +71,12 @@ CONTROL_RUNS: Final[str] = "src/backtest/intraday_runs.py"
 CONTROL_RULES: Final[str] = "src/backtest/intraday_selection.py"
 CONTROL_CLI: Final[str] = "scripts/run_phase4b3.py"
 CONTROL_REPORT: Final[str] = "scripts/analyze_phase4b3.py"
+FINANCE_RULES: Final[str] = "src/finance/assumptions.py"
+FINANCE_PROFILES: Final[str] = "src/finance/profiles.py"
+FINANCE_BATTERY: Final[str] = "src/finance/battery_plan.py"
+FINANCE_FLOWS: Final[str] = "src/finance/cashflow.py"
+FINANCE_RISK: Final[str] = "src/finance/risk.py"
+FINANCE_REPORT: Final[str] = "scripts/analyze_phase5.py"
 
 FORECASTING: Final[str] = "tests/test_forecasting.py"
 WALK_FORWARD: Final[str] = "tests/test_walk_forward.py"
@@ -85,9 +91,11 @@ STOCHASTIC: Final[str] = "tests/test_phase4b2_stochastic.py"
 STOCHASTIC_PIPELINE: Final[str] = "tests/test_phase4b2_cli.py"
 CONTROL: Final[str] = "tests/test_phase4b3_control.py"
 CONTROL_PIPELINE: Final[str] = "tests/test_phase4b3_cli.py"
+FINANCE: Final[str] = "tests/test_phase5_finance.py"
+FINANCE_PIPELINE: Final[str] = "tests/test_phase5_cli.py"
 SUITE: Final[Tuple[str, ...]] = (
     FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS, LEARNING, EVALUATION, PIPELINE, SCENARIO_TESTS,
-    STOCHASTIC, STOCHASTIC_PIPELINE, CONTROL, CONTROL_PIPELINE,
+    STOCHASTIC, STOCHASTIC_PIPELINE, CONTROL, CONTROL_PIPELINE, FINANCE, FINANCE_PIPELINE,
 )
 
 
@@ -502,6 +510,61 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
     _m("4B.3: EVPI medido desde el ensemble", CONTROL_PIPELINE,
        (CONTROL_REPORT, "base = study.series(NET, (node, rrep, 0, NEUTRAL))",
         "base = study.series(NET, (node, rrep, 0, ENSEMBLE))")),
+    # --- Evaluación financiera (Fase 5)
+    _m("Fase 5: el flujo descuenta también el desgaste", FINANCE,
+       (FINANCE_FLOWS, "    arbitrage = gross * volume",
+        "    arbitrage = (gross - life * plan.replacement_usd_kwh * KWH_PER_MWH * duration_h(battery)) * volume")),
+    _m("Fase 5: USD/kWh a USD/kW con otra duración", FINANCE,
+       (FINANCE_RULES, "self.energy_usd_kwh * duration_h(battery)", "self.energy_usd_kwh * 2.0")),
+    _m("Fase 5: acepta un CAPEX de otra duración", FINANCE,
+       (FINANCE_RULES, "    if declared != modelled:", "    if False:")),
+    _m("Fase 5: potencia por horas nominales", FINANCE,
+       (FINANCE_RULES, "return usable * battery.eta_discharge /", "return battery.capacity_mwh /")),
+    _m("Fase 5: potencia sin ajuste a la demanda", FINANCE,
+       (FINANCE_RULES, "* self.availability\n                     * self.demand_adjustment)", "* self.availability)")),
+    _m("Fase 5: la tasa de impuesto nueva parte un año después", FINANCE,
+       (FINANCE_RULES, 'side="right") - 1]', 'side="left") - 1]')),
+    _m("Fase 5: 2026S2 como caso central", FINANCE,
+       (FINANCE_RULES, 'if central.get("regimen") == "2026S2":', "if False:")),
+    _m("Fase 5: anualiza con días de 24 horas", FINANCE,
+       (FINANCE_PROFILES, "per_mw = HOURS_PER_YEAR / hours /", "per_mw = HOURS_PER_YEAR / (24.0 * len(days)) /")),
+    _m("Fase 5: haircut al revés", FINANCE,
+       (FINANCE_PROFILES, "haircut * one + (1.0 - haircut) * other", "(1.0 - haircut) * one + haircut * other")),
+    _m("Fase 5: vida consumida con otro R_rep", FINANCE_PIPELINE,
+       (FINANCE_PROFILES, "/ (replacement_usd_mwh * battery.capacity_mwh)", "/ (1e5 * battery.capacity_mwh)")),
+    _m("Fase 5: la batería nueva no se gasta el resto del año", FINANCE,
+       (FINANCE_BATTERY, "age = np.maximum(end - new, 0.0)", "age = np.where(new > 0.0, 0.0, end)")),
+    _m("Fase 5: el calendario no degrada", FINANCE,
+       (FINANCE_BATTERY, "life * plan.soh_loss_per_life + plan.calendar_loss", "life * plan.soh_loss_per_life")),
+    _m("Fase 5: la ampliación no recupera toda la capacidad", FINANCE,
+       (FINANCE_BATTERY, "np.maximum(1.0 - (size * soh)", "np.maximum(0.9 - (size * soh)")),
+    _m("Fase 5: sin escudo por depreciación", FINANCE,
+       (FINANCE_FLOWS, "tax_paid(operating + residual - depreciation,", "tax_paid(operating + residual,")),
+    _m("Fase 5: deprecia desde el año de la compra", FINANCE,
+       (FINANCE_FLOWS, "expense = (total - before)[..., :-1] / life", "expense = (total - before)[..., 1:] / life")),
+    _m("Fase 5: las pérdidas no se arrastran", FINANCE,
+       (FINANCE_FLOWS, "            loss = np.maximum(-base, 0.0)", "            loss = np.zeros_like(base)")),
+    _m("Fase 5: el año 0 también se descuenta", FINANCE,
+       (FINANCE_FLOWS, "-np.arange(np.shape(free)[-1], dtype=np.float64))",
+        "-np.arange(1, np.shape(free)[-1] + 1, dtype=np.float64))")),
+    _m("Fase 5: payback en el primer cruce", FINANCE,
+       (FINANCE_FLOWS, "last = int(negative[-1])", "last = int(np.flatnonzero(total >= 0.0)[0]) - 1")),
+    _m("Fase 5: el valor residual se recupera completo", FINANCE,
+       (FINANCE_FLOWS, "plan.residual_realization * (state.remaining", "1.0 * (state.remaining")),
+    _m("Fase 5: el muestreo doble es el simple", FINANCE,
+       (FINANCE_RISK, '    if sampling == "simple":', "    if True:")),
+    _m("Fase 5: el tornado no mueve el pago por potencia", FINANCE,
+       (FINANCE_RISK, "paid *= new / float(getattr(old, field))", "paid *= 1.0")),
+    _m("Fase 5: capital de trabajo con desgaste", FINANCE,
+       (FINANCE_RISK, "    cash = gross - fixed_usd_day", "    cash = net - fixed_usd_day")),
+    _m("Fase 5: acepta corridas de otra batería", FINANCE_PIPELINE,
+       (FINANCE_REPORT, 'if any(identity["battery"][name] != getattr(battery, name) for name in physical):',
+        "if False:")),
+    _m("Fase 5: telemetría medida contra el MPC de 1 h", FINANCE_PIPELINE,
+       (FINANCE_REPORT, "evaluation.project(node, DAY_AHEAD, regime)._replace",
+        "evaluation.project(node, HOURLY_DELAY, regime)._replace")),
+    _m("Fase 5: imprime un carácter que Windows no redirige", FINANCE_PIPELINE,
+       (FINANCE_REPORT, '"VPN adicional, MUSD"', '"\u0394VPN, MUSD"')),
 )
 
 
@@ -535,7 +598,7 @@ def run_suite(files: Sequence[str], mutant: Optional[Mutant] = None) -> Outcome:
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="mut4a_", ignore_cleanup_errors=True) as name:
         folder = Path(name)
-        for part in ("src", "scripts", "tests"):
+        for part in ("src", "scripts", "tests", "configs"):
             shutil.copytree(ROOT / part, folder / part, ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy2(ROOT / "pyproject.toml", folder)
         if mutant is not None:
