@@ -350,7 +350,7 @@ def table_economics(data: Economics, measured: Measured, sampler: Sampler) -> pd
     return pd.DataFrame(rows)
 
 
-def _difference(data: Economics, measured: Measured, a: Key, b: Key) -> Row:
+def difference(data: Economics, measured: Measured, a: Key, b: Key) -> Row:
     """``A - B`` en todas las medidas, pareado, y el test HAC sobre el neto diario."""
     ours, theirs = (data.daily[NET][key].to_numpy() for key in (a, b))
     row: Row = {}
@@ -369,7 +369,7 @@ def table_value(data: Economics, measured: Measured) -> pd.DataFrame:
     cases += [("VSS_cvar", weight, model_name(weight), NEUTRAL) for weight in RISK_WEIGHTS if weight > 0.0]
     return pd.DataFrame([
         {"node": node, "rrep": rrep, "lag": lag, "medida": name, "lambda": weight, "A": a, "B": b,
-         **_difference(data, measured, (node, rrep, lag, a), (node, rrep, lag, b))}
+         **difference(data, measured, (node, rrep, lag, a), (node, rrep, lag, b))}
         for node, rrep, lag in product(NODES, RREPS, LAGS) for name, weight, a, b in cases])
 
 
@@ -385,7 +385,7 @@ def table_tests(data: Economics, measured: Measured) -> pd.DataFrame:
             cases += [("generador", f"{model}_{generator}", model) for model in dict.fromkeys((NEUTRAL, best))]
         cases += [("nivel 95 %", f"{model_name(weight)}_a95", model_name(weight)) for weight in RISK_WEIGHTS]
         rows += [{"familia": family, "node": node, "rrep": rrep, "lag": lag, "A": a, "B": b,
-                  **_difference(data, measured, (node, rrep, lag, a), (node, rrep, lag, b))}
+                  **difference(data, measured, (node, rrep, lag, a), (node, rrep, lag, b))}
                  for family, a, b in cases if (node, rrep, lag, a) in measured]
     table = pd.DataFrame(rows)
     table["p_holm"] = table.groupby(["familia", "rrep"])["p_hac14"].transform(

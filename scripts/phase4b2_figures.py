@@ -46,7 +46,7 @@ GENERATOR_LABELS: Final[Dict[str, str]] = {"resid_boot": "errores pasados", "lgb
 POINT: Final[Tuple[str, ...]] = ("sma_7d", "lear", "lgbm", "ensemble", "reactive_lag1")
 CVAR_TEXT: Final[str] = "CVaR 90 % de la utilidad diaria, USD/MW-día"
 
-__all__ = ["draw", "figures"]
+__all__ = ["Label", "draw", "figures", "name_points"]
 
 
 def _weight(model: str) -> float:
@@ -68,7 +68,7 @@ class Label(NamedTuple):
     color: str
 
 
-def _name_points(figure: Figure, ax: Axes, labels: Sequence[Label], curves: Sequence[np.ndarray]) -> None:
+def name_points(figure: Figure, ax: Axes, labels: Sequence[Label], curves: Sequence[np.ndarray]) -> None:
     """Pone cada rótulo en la posición más libre alrededor de su punto.
 
     Args:
@@ -238,7 +238,7 @@ def frontier(tables: Tables, chosen: Chosen, rrep: float, risk: Tuple[str, str])
     figure.legend(handles=handles, loc="outside upper left", ncols=3, borderaxespad=0.2)
     figure.draw_without_rendering()
     for ax, labels, curves in panels:
-        _name_points(figure, ax, labels, curves)
+        name_points(figure, ax, labels, curves)
     return figure
 
 
@@ -343,7 +343,7 @@ def volume_or_order(tables: Tables, generator: str) -> Figure:
     figure.legend(handles=handles, loc="outside upper left", ncols=3, borderaxespad=0.2)
     figure.draw_without_rendering()
     for ax, labels, curves in panels:
-        _name_points(figure, ax, labels, curves)
+        name_points(figure, ax, labels, curves)
     return figure
 
 

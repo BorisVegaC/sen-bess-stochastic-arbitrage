@@ -1,4 +1,4 @@
-"""Prueba por mutaciones de las Fases 4A, 4B.1 y 4B.2: inyecta fallas deliberadas y exige que la suite las detecte.
+"""Prueba por mutaciones de las Fases 4A y 4B: inyecta fallas deliberadas y exige que la suite las detecte.
 
 Uso, desde la raíz del repo::
 
@@ -63,6 +63,14 @@ RULES: Final[str] = "src/backtest/scenario_selection.py"
 CHECKS: Final[str] = "src/backtest/scenario_diagnostics.py"
 STOCHASTIC_CLI: Final[str] = "scripts/run_phase4b2.py"
 STOCHASTIC_REPORT: Final[str] = "scripts/analyze_phase4b2.py"
+INTRADAY: Final[str] = "src/forecasting/intraday.py"
+NOWCAST: Final[str] = "src/forecasting/nowcast.py"
+CENTRED: Final[str] = "src/forecasting/intraday_scenarios.py"
+RECEDING: Final[str] = "src/optimization/receding.py"
+CONTROL_RUNS: Final[str] = "src/backtest/intraday_runs.py"
+CONTROL_RULES: Final[str] = "src/backtest/intraday_selection.py"
+CONTROL_CLI: Final[str] = "scripts/run_phase4b3.py"
+CONTROL_REPORT: Final[str] = "scripts/analyze_phase4b3.py"
 
 FORECASTING: Final[str] = "tests/test_forecasting.py"
 WALK_FORWARD: Final[str] = "tests/test_walk_forward.py"
@@ -75,9 +83,11 @@ PIPELINE: Final[str] = "tests/test_phase4b1_cli.py"
 SCENARIO_TESTS: Final[str] = "tests/test_phase4b2_scenarios.py"
 STOCHASTIC: Final[str] = "tests/test_phase4b2_stochastic.py"
 STOCHASTIC_PIPELINE: Final[str] = "tests/test_phase4b2_cli.py"
+CONTROL: Final[str] = "tests/test_phase4b3_control.py"
+CONTROL_PIPELINE: Final[str] = "tests/test_phase4b3_cli.py"
 SUITE: Final[Tuple[str, ...]] = (
     FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS, LEARNING, EVALUATION, PIPELINE, SCENARIO_TESTS,
-    STOCHASTIC, STOCHASTIC_PIPELINE,
+    STOCHASTIC, STOCHASTIC_PIPELINE, CONTROL, CONTROL_PIPELINE,
 )
 
 
@@ -117,7 +127,9 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
         ENGINE, "visible_history(prices, window.decision_ts, info_lag_hours)",
         'visible_history(prices, window.decision_ts + pd.Timedelta(hours=dt_h * (policy.cadence == "interval")), '
         "info_lag_hours)")),
-    _m("la reactiva usa pi_{t-2}", WALK_FORWARD, (POLICIES, ".to_numpy()[-1:]", ".to_numpy()[-2:-1]")),
+    _m("la reactiva usa pi_{t-2}", WALK_FORWARD, (
+        POLICIES, "        signal = history_df[CMG_COLUMN].to_numpy()[-1:]",
+        "        signal = history_df[CMG_COLUMN].to_numpy()[-2:-1]")),
     _m("previsión perfecta en un modelo causal", COMMAND_LINE,
        (RUNS, "if spec.model == ORACLE else", 'if spec.model in (ORACLE, "sma_7d") else')),
     # --- Cambios de hora
@@ -160,7 +172,8 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
     _m("ventana de cuantiles de 27 días", WALK_FORWARD,
        (POLICIES, "day - window_days * ONE_DAY", "day - (window_days - 1) * ONE_DAY")),
     _m("umbrales de la reactiva nunca se actualizan", WALK_FORWARD,
-       (POLICIES, "if day != window.day:", "if day is None:")),
+       (POLICIES, "state.memory or (None, None)\n        if day != window.day:",
+        "state.memory or (None, None)\n        if day is None:")),
     # --- Liquidación
     _m("rainflow día por día", SETTLING, (
         RAINFLOW, "cycles = count_cycles(values, periodic=periodic)",
@@ -414,6 +427,81 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
     _m("4B.2: diferenciales escalados que mueven la media", SCENARIO_TESTS,
        (CHECKS, "np.maximum(mean + factor * (table[FORECAST] - mean), 0.0)",
         "np.maximum(factor * table[FORECAST], 0.0)")),
+    # --- Nowcast intradiario (4B.3)
+    _m("4B.3: el nowcast ve el cuarto que despacha", CONTROL,
+       (INTRADAY, "positions - 1 - self.lag_quarters", "positions - self.lag_quarters")),
+    _m("4B.3: el desfase no llega al nowcast", CONTROL,
+       (INTRADAY, "positions - 1 - self.lag_quarters", "positions - 1")),
+    _m("4B.3: rige un day-ahead aún no publicado", CONTROL,
+       (INTRADAY, "(into_day >= self.lag_quarters)", "(into_day >= 0)")),
+    _m("4B.3: residuo contra la otra versión del day-ahead", CONTROL,
+       (INTRADAY, "np.where(version == 0, *pair)", "np.where(version == 1, *pair)")),
+    _m("4B.3: el decaimiento se ajusta con el holdout", CONTROL,
+       (INTRADAY, "np.arange(prices.size) < known, prices, np.nan", "np.arange(prices.size) >= 0, prices, np.nan"),
+       (INTRADAY, "np.arange(max(known - horizon + 1, 0))", "np.arange(prices.size - horizon + 1)")),
+    _m("4B.3: phi sin contar el desfase", CONTROL,
+       (INTRADAY, "age = np.array(HORIZONS) + base.lag_quarters", "age = np.array(HORIZONS)")),
+    _m("4B.3: nivel y pico intercambiados", CONTROL,
+       (INTRADAY, "[observed.level, observed.last - observed.level]",
+        "[observed.last - observed.level, observed.level]")),
+    _m("4B.3: nowcast negativo", CONTROL,
+       (INTRADAY, "np.maximum(path + correction, 0.0)", "path + correction")),
+    _m("4B.3: LightGBM se ajusta con lo que va a pronosticar", CONTROL,
+       (NOWCAST, "int(starts[refit_day]) - base.lag_quarters", "int(starts[days[1] + 1])")),
+    _m("4B.3: el objetivo no descuenta la corrección lineal", CONTROL,
+       (NOWCAST, "self.base.ahead(positions, horizon) - self.linear[positions, column]",
+        "self.base.ahead(positions, horizon) - 0.0 * self.linear[positions, column]")),
+    _m("4B.3: usa el residuo de un día aún no publicado", CONTROL,
+       (NOWCAST, "-(-(target - self._seen[positions]) // DAY_QUARTERS) * DAY_QUARTERS",
+        "np.full(positions.size, DAY_QUARTERS)")),
+    # --- Horizonte móvil (4B.3)
+    _m("4B.3: el bloque horario suma sus cuartos", CONTROL,
+       (RECEDING, "padded[near:].reshape(-1, QUARTERS).mean(axis=1)",
+        "padded[near:].reshape(-1, QUARTERS).sum(axis=1)")),
+    _m("4B.3: sin desempate entre horas iguales", CONTROL,
+       (RECEDING, "TIE_BREAK: Final[float] = 1e-3", "TIE_BREAK: Final[float] = 0.0")),
+    _m("4B.3: hereda la energía en el tramo más caro", CONTROL,
+       (RECEDING, "start + cheapest_first(self._costs.caps_mwh - start, charge)",
+        "start + cheapest_first((self._costs.caps_mwh - start)[::-1], charge)[::-1]")),
+    _m("4B.3: el control protege la cola equivocada", CONTROL,
+       (RECEDING, "padded[:, grid.first :] = scenarios - price[:steps]",
+        "padded[:, grid.first :] = price[:steps] - scenarios")),
+    _m("4B.3: el horizonte termina hoy", CONTROL,
+       (ENGINE, 'stop = position + 1 if cadence == "interval" else horizon',
+        'stop = position + 1 if cadence == "interval" else end')),
+    _m("4B.3: el reactivo ignora el desgaste", CONTROL,
+       (POLICIES, "self._cycle_cost = costs.c_cell_usd_per_mwh +",
+        "self._cycle_cost = 0.0 * costs.c_cell_usd_per_mwh +")),
+    _m("4B.3: el reactivo repone al precio alto", CONTROL,
+       (POLICIES, "worth = sell - low / battery.eta_charge", "worth = sell - high / battery.eta_charge")),
+    # --- Escenarios centrados (4B.3)
+    _m("4B.3: dona el día en curso", CONTROL,
+       (CENTRED, "np.flatnonzero(self._whole[:today] & published)", "np.flatnonzero(self._whole[: today + 1])")),
+    _m("4B.3: escenarios sin centrar", CONTROL,
+       (CENTRED, "paths + (nowcast - paths.mean(axis=0))", "paths + 0.0 * (nowcast - paths.mean(axis=0))")),
+    _m("4B.3: errores de otra hora de decisión", CONTROL,
+       (CENTRED, "self._errors[known, slots[0]][:, slots]", "self._errors[known, 0][:, slots]")),
+    # --- Selección, identidad e informe (4B.3)
+    _m("4B.3: gana la opción menos rentable", CONTROL,
+       (CONTROL_RULES, "simplest_not_worse(-np.asarray(nets))", "simplest_not_worse(np.asarray(nets))")),
+    _m("4B.3: la selección recibe el holdout", CONTROL_PIPELINE,
+       (CONTROL_CLI, "    markets = load_markets(args, VALIDATION[1])",
+        "    markets = load_markets(args, HOLDOUT[1])")),
+    _m("4B.3: la identidad no guarda el pronóstico", CONTROL_PIPELINE,
+       (CONTROL_CLI, "market.sha256, forecast_sha256=sha256,", 'market.sha256, forecast_sha256="",')),
+    _m("4B.3: telemetría con signo invertido", CONTROL_PIPELINE,
+       (CONTROL_REPORT, "difference(study, measured, current, late)", "difference(study, measured, late, current)")),
+    _m("4B.3: captura contra el techo horario", CONTROL_PIPELINE,
+       (CONTROL_REPORT, "def ceiling_of(key: Key, name: str = CEILING)",
+        "def ceiling_of(key: Key, name: str = CEILING_1H)")),
+    _m("4B.3: riesgo-retorno con el CVaR sin cambiar de signo", CONTROL_PIPELINE,
+       (CONTROL_REPORT, '("neto_por_cvar90", "cvar90_usd_mw_dia", -1.0)',
+        '("neto_por_cvar90", "cvar90_usd_mw_dia", 1.0)')),
+    _m("4B.3: riesgo-retorno anual en vez de diario", CONTROL_PIPELINE,
+       (CONTROL_REPORT, "np.asarray(net) * 24.0 / HOURS_PER_YEAR", "np.asarray(net) * 1.0")),
+    _m("4B.3: EVPI medido desde el ensemble", CONTROL_PIPELINE,
+       (CONTROL_REPORT, "base = study.series(NET, (node, rrep, 0, NEUTRAL))",
+        "base = study.series(NET, (node, rrep, 0, ENSEMBLE))")),
 )
 
 

@@ -104,6 +104,15 @@ class RunSpec:
         """Aversión al riesgo del despacho; neutral salvo en las corridas con escenarios."""
         return RiskAversion()
 
+    @property
+    def track(self) -> Track:
+        """Con qué estrategias se compara."""
+        return BASELINES.get(self.model, "day_ahead")
+
+    def own_policy(self, battery: BatteryBESS, forecaster: Optional[PriceForecaster]) -> Optional[DispatchPolicy]:
+        """Estrategia propia de una fase posterior; ``None`` si es una de las que arma ``build_policy``."""
+        return None
+
     def shared_identity(self) -> Dict[str, Any]:
         """Lo que dos corridas deben tener en común para poder compararse."""
         battery = {name: value for name, value in vars(BatteryBESS()).items() if not name.startswith("_")}
@@ -158,6 +167,9 @@ def build_policy(
     forecaster: Optional[PriceForecaster] = None,
 ) -> DispatchPolicy:
     """Estrategia de ``spec.model``, o el MILP con ``forecaster`` si se entrega. ``prices`` solo llega al oráculo."""
+    own = spec.own_policy(battery, forecaster)
+    if own is not None:
+        return own
     if spec.model == REACTIVE:
         return ReactiveLagPolicy(battery, spec.quantiles)
     if spec.model == RULE:
@@ -187,7 +199,7 @@ def _settled_run(
     battery = BatteryBESS()
     daily = daily_table(settlement.ledger, battery)
     report = {
-        "track": BASELINES.get(spec.model, "day_ahead"),
+        "track": spec.track,
         "label": spec.label,
         "identity": spec.identity(resolution),
         "summary": {**summarize(settlement, daily, battery), **NOT_REPORTED.get(spec.model, {})},

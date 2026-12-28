@@ -23,14 +23,15 @@ sen-bess-stochastic-arbitrage/
 │   ├── data/           # ingesta y limpieza -> parquet
 │   ├── physics/        # BatteryBESS (dinámica de SoC, límites, degradación)
 │   ├── battery/        # rainflow ASTM E1049-85 (conteo de ciclos, sin solver)
-│   ├── forecasting/    # pronósticos de CMg: por slot local (4A), LEAR y LightGBM (4B.1); escenarios (4B.2)
-│   ├── optimization/   # Oráculo MILP, planificador day-ahead, MPC estocástico (4B)
+│   ├── forecasting/    # pronósticos de CMg: por slot local (4A), LEAR y LightGBM (4B.1), escenarios (4B.2),
+│   │                   #   nowcast intradiario (4B.3)
+│   ├── optimization/   # Oráculo MILP, planificador day-ahead con CVaR y horizonte móvil a 15 min
 │   └── backtest/       # motor walk-forward causal, liquidación, métricas, corridas guardadas e inferencia
 ├── scripts/            # línea de comandos: fetch_sample, download_history, run_oracle_benchmark,
 │                       #   run_phase4a_baselines, run_phase4a_mutations, analyze_phase4a_diagnostics
 │                       #   (dibuja con phase4a_figures), run_phase4b1 (usa analyze_phase4b1,
-│                       #   analyze_phase4b1_regime y phase4b1_figures) y run_phase4b2 (usa
-│                       #   analyze_phase4b2 y phase4b2_figures)
+│                       #   analyze_phase4b1_regime y phase4b1_figures), run_phase4b2 y run_phase4b3 (cada uno
+│                       #   con su analyze_* y su *_figures)
 └── tests/              # suite pytest
 ```
 
@@ -51,7 +52,7 @@ src/forecasting                  src/optimization.oracle
       ▼
 src/optimization
   ├─ day_ahead            (el MILP del oráculo sobre un pronóstico de 48 h)
-  └─ stochastic_mpc       (Pyomo+HiGHS, escenarios -> primera acción)
+  └─ receding             (el mismo problema re-resuelto cada 15 min -> primera acción)
       │   consulta restricciones a
       ▼
 src/physics.BatteryBESS   (step / check_constraints / ciclos / degradación)
@@ -298,6 +299,70 @@ run_phase4b2 informe      contra las fases 4A y 4B.1, en los mismos 517 días
   P.MONTT el generador de mejor CRPS del holdout rinde menos que `resid_boot`; conviene que la Fase 4B.3 elija
   escenarios por el puntaje del ingreso de un plan.
 
+## Control intradiario y valor de la latencia (Fase 4B.3)
+
+```
+results/phase4b1: ensemble day-ahead rolling, en sus dos versiones por día (con d-1 completo, o solo hasta d-2)
+  │
+  ▼
+run_phase4b3 seleccion   precios < 2025-07-15 ── neto del MPC (decaimiento, LightGBM, controlador)
+  │                      │                   └── ingreso de un plan (qué días donan escenarios)
+  │                      └─> control_congelado.json (su huella viaja a todo lo que sigue)
+  ▼
+run_phase4b3 nowcast     corrección de cada cuarto de hora y horizonte, por barra y desfase
+  ▼
+run_phase4b3 despacho    horizonte móvil re-resuelto cada 15 min ──> el mismo motor y un solo rainflow
+  ▼
+run_phase4b3 piloto      escenarios centrados en el nowcast y CVaR sobre lo que queda del día
+  ▼
+run_phase4b3 informe     latencia, prima sub-horaria, EVPI, desgaste y riesgo-retorno, contra todas las fases
+```
+
+* **Qué se sabe en `t`.** El precio hasta `t - 15 min - desfase`. Con desfase 0 es el último cuarto de hora cerrado.
+* **Day-ahead vigente** (`forecasting.intraday`). El ensemble que usa `d-1` completo solo existe desde las 00:00 de
+  `d` más el desfase; antes rige el que usa hasta `d-2`. Se extiende por bloque horario a 15 min.
+* **`mpc_ar_da`:** `max(0, DA + φ^k · residuo)`, con `k` la antigüedad del último residuo publicado. `φ` se ajusta por
+  barra y desfase con lo previo al holdout. Se comparó con un coeficiente libre por horizonte y con separar el nivel
+  de la última hora del pico del último cuarto: ninguno mejoró el neto de forma significativa.
+* **`mpc_lgbm_now`:** un LightGBM por barra y desfase corrige lo que le falta a esa recta en las próximas 4 h, con
+  rezagos cortos, rampa, volatilidad y calendario. Se reajusta cada semana solo con lo ya publicado.
+* **Horizonte móvil** (`optimization.receding`). Cada 15 min se optimiza desde ahora hasta el fin de `d+1`, con el SoC
+  inicial como destino, y se ejecuta un solo cuarto. Las dos primeras horas van a 15 min y el resto por hora. Es un LP
+  con el mismo desgaste por tramos; el modelo se arma una vez y en cada paso cambian costos y límites.
+
+  | Variante (121 días previos al holdout) | s por día simulado | Neto |
+  |---|---|---|
+  | Todo a 15 min | 5,4 | referencia (10 días) |
+  | **2 h a 15 min y después por hora** | 1,1 | −2,0 a +1,3 % en esos 10 días |
+  | 4 h a 15 min y después por hora | 1,2 | igual (p ≥ 0,28) |
+  | Ventana de 6 h anclada al plan day-ahead | 0,5 | −4,8 mil USD/MW-año en CRUCERO (p = 0,001) |
+
+* **Una sola solución.** Entre horas de igual precio se actúa antes, y lo ejecutado se reparte desde el tramo de
+  profundidad más barato. Así el despacho no depende de la base del simplex: partir de cero o de la base anterior da
+  lo mismo.
+* **Sin corrección es el plan de 4B.1.** Con `φ = 0` cada hora mueve la misma energía que el day-ahead, si este hereda
+  también la energía desde el tramo más barato. El planificador de las fases 4A y 4B.1 hereda en cambio el reparto que
+  entregue el solver, uno entre varios de igual costo.
+* **`reactive_rrep`:** la señal y los umbrales de `reactive_lag1` (Q25 y Q75 de 28 días), pero cada tramo de
+  profundidad opera solo si vender a Q75 lo que se carga ahora, o reponer a Q25 lo que se descarga, paga pérdidas y
+  desgaste. Un precio plano no genera arbitraje por sí solo: hace falta esa referencia de valor futuro, que es la que
+  la reactiva ya usaba.
+* **Versión horaria** (`*_1h`): el mismo nowcast y la misma información, pero decide al comenzar cada hora y mantiene
+  la potencia. La diferencia es la prima sub-horaria.
+* **Piloto `mpc_resid_boot`:** 50 trayectorias de errores del propio nowcast a esa misma hora en días previos,
+  truncadas en 0 y centradas para que promedien exactamente el nowcast. Con aversión cero es el determinístico.
+* **Valor de la telemetría:** neto sin desfase menos neto con desfase, del mismo controlador. Es un máximo: supone que
+  el precio que se ve a los 15 min es el definitivo con que se liquida. El CMg en línea puede diferir y no está en el
+  histórico descargado, así que esa diferencia hay que medirla antes de pagar por la señal.
+* **Con qué se compara un precio tardío.** Con 1 h o 6 h de desfase, a las 00:00 aún faltan precios de la víspera: el
+  day-ahead que existe a esa hora es el de 24 h. Contra él, a 100k, el MPC gana con 1 h de desfase 31,3 mil USD/MW-año
+  [21,5; 42,3] en P.MONTT y 4,7 [2,8; 6,8] en CRUCERO; con 6 h la diferencia ya no es significativa.
+* **Límite de la regla de selección.** Se eligió un solo controlador para los cuatro desfases. Sin desfase,
+  `mpc_lgbm_now` rinde entre 1,0 y 2,5 mil USD/MW-año más que `mpc_ar_da` en las cuatro celdas (p ≤ 0,003), y con
+  24 h no gana en ninguna. Con precio en línea conviene elegir el nowcast por desfase.
+* **Riesgo-retorno entre barras:** neto medio diario por dólar de CVaR 90 % perdido, o de desviación estándar. Es
+  infinito donde el peor 10 % de los días gana dinero.
+
 ## Garantía anti look-ahead
 
 * **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
@@ -315,7 +380,8 @@ run_phase4b2 informe      contra las fases 4A y 4B.1, en los mismos 517 días
   5 días con cambio de hora, y exige que pronóstico y despacho no cambien.
   `tests/test_phase4b1_forecasting.py` hace lo mismo con LEAR y LightGBM, bit a bit, e incluso entregándoles la
   serie completa sin truncar, y `tests/test_phase4b2_scenarios.py` con los cuantiles, la corrección conformal y los
-  tres generadores de escenarios.
+  tres generadores de escenarios. `tests/test_phase4b3_control.py` corrompe el cuarto en curso y todo lo no publicado con
+  desfases de 0, 1, 6 y 24 h y exige las mismas variables, el mismo nowcast y el mismo despacho, bit a bit.
   `scripts/run_phase4a_mutations.py` inyecta fallas deliberadas (fugas, drift, contabilidad) y exige
   que la suite las detecte todas.
 
@@ -332,4 +398,4 @@ run_phase4b2 informe      contra las fases 4A y 4B.1, en los mismos 517 días
 | 4A.5 | `backtest/inference.py`, `backtest/diagnostics.py`, `scripts/analyze_phase4a_diagnostics.py` | **Completada** |
 | 4B.1 | `forecasting` (`features`, `transforms`, `lear`, `boosting`, `learned`, `holidays_cl`), `backtest` (`forecast_store`, `model_selection`), `scripts/run_phase4b1.py` | **Completada** |
 | 4B.2 | `forecasting` (`quantiles`, `scenarios`), `optimization` (CVaR en `dispatch_problem`, `backends` y `day_ahead`), `backtest` (`scenario_store`, `scenario_selection`, `scenario_diagnostics`, `probabilistic`, `risk`), `scripts/run_phase4b2.py` | **Completada** |
-| 4B.3 | MPC intradiario | Pendiente |
+| 4B.3 | `forecasting` (`intraday`, `nowcast`, `intraday_scenarios`), `optimization/receding.py`, `backtest` (`intraday_runs`, `intraday_selection`, cadencias y políticas intradiarias), `scripts/run_phase4b3.py` | **Completada** |

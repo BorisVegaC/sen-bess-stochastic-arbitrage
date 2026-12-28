@@ -10,6 +10,8 @@ Cadencias
 * ``day``: decide a las 00:00 locales de ``d`` (a la 01:00 si no existen),
   planifica ``[d, d+1]`` y ejecuta los 92, 96 o 100 cuartos de ``d``.
 * ``interval``: decide al inicio de cada intervalo y ejecuta solo ese.
+* ``receding``: igual, pero planifica desde ese intervalo hasta el fin de ``d+1``.
+* ``receding_hour``: lo mismo al inicio de cada hora, y ejecuta la hora completa.
 
 El horizonte se corta al final de la evaluación, igual que en
 ``solve_rolling_oracle``: con frontera terminal fija, el SoC termina donde
@@ -30,7 +32,7 @@ import pandas as pd
 from data.schema import HOUR, TZ_LOCAL, Freq, freq_step, local_day_start_utc, validate_canonical_df
 from physics.battery import BatteryBESS
 
-Cadence = Literal["day", "interval"]
+Cadence = Literal["day", "interval", "receding", "receding_hour"]
 ONE_DAY: Final[dt.timedelta] = dt.timedelta(days=1)
 PLAN_TOL_MW: Final[float] = 1e-6  # holgura del solver; más que esto es un plan infactible
 
@@ -147,9 +149,11 @@ def decision_windows(
         )
         if cadence == "day":
             yield DecisionWindow(day, index[begin], index[begin:horizon], end - begin)
-        else:
-            for position in range(begin, end):
-                yield DecisionWindow(day, index[position], index[position : position + 1], 1)
+            continue
+        size = int(HOUR / (index[1] - index[0])) if cadence == "receding_hour" else 1
+        for position in range(begin, end, size):
+            stop = position + 1 if cadence == "interval" else horizon
+            yield DecisionWindow(day, index[position], index[position:stop], size)
 
 
 # ---------------------------------------------------------------------------
