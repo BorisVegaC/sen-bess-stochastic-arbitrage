@@ -11,7 +11,7 @@ from typing import Any, Dict, Final, Literal
 import lightgbm as lgb
 import numpy as np
 
-Loss = Literal["l2", "huber"]
+Loss = Literal["l2", "huber", "quantile"]
 TREES: Final[int] = 200
 HOURS_PER_LEAF: Final[int] = 60
 HUBER_DELTA: Final[float] = 1.35  # en desviaciones estándar robustas: eficiencia de 95 % con errores normales
@@ -22,7 +22,7 @@ PARAMETERS: Final[Dict[str, Any]] = {
 
 
 def fit_boosting(
-    features: np.ndarray, target: np.ndarray, loss: Loss, num_leaves: int, per_hour: int = 1
+    features: np.ndarray, target: np.ndarray, loss: Loss, num_leaves: int, per_hour: int = 1, alpha: float = HUBER_DELTA
 ) -> lgb.Booster:
     """Ajusta el modelo; los mismos datos dan el mismo resultado.
 
@@ -32,8 +32,9 @@ def fit_boosting(
         loss: Pérdida.
         num_leaves: Hojas por árbol.
         per_hour: Filas por hora (4 con precios de 15 min), para exigir las mismas horas por hoja.
+        alpha: Umbral de ``huber``, o nivel del cuantil con ``quantile``.
     """
-    parameters = {**PARAMETERS, "objective": loss, "alpha": HUBER_DELTA, "num_leaves": num_leaves,
+    parameters = {**PARAMETERS, "objective": loss, "alpha": alpha, "num_leaves": num_leaves,
                   "min_data_in_leaf": HOURS_PER_LEAF * per_hour}
     data = lgb.Dataset(features, target, categorical_feature=[0], params=parameters, free_raw_data=True)
     return lgb.train(parameters, data, num_boost_round=TREES)

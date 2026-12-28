@@ -98,7 +98,7 @@ class Results(NamedTuple):
 # ---------------------------------------------------------------------------
 # Lectura
 # ---------------------------------------------------------------------------
-def _benchmark_files(folder: Path, wanted: Sequence[Key]) -> Dict[Key, Path]:
+def benchmark_files(folder: Path, wanted: Sequence[Key]) -> Dict[Key, Path]:
     """Corridas de la Fase 4A, verificadas como en su diagnóstico: mismos precios, rango y parámetros.
 
     Raises:
@@ -118,7 +118,7 @@ def _benchmark_files(folder: Path, wanted: Sequence[Key]) -> Dict[Key, Path]:
     return out
 
 
-def _new_files(folder: Path, runs: Sequence[Tuple[RunSpec, Dict[str, str]]]) -> Dict[Key, Path]:
+def new_files(folder: Path, runs: Sequence[Tuple[RunSpec, Dict[str, str]]]) -> Dict[Key, Path]:
     """Corridas de la Fase 4B.1.
 
     Raises:
@@ -150,7 +150,7 @@ def load_results(
     """
     wanted: List[Key] = list(product(NODES, RREPS, LAGS, ("1h", HELD), (ORACLE, SMA, DOW, REACTIVE)))
     wanted += product(NODES, RREPS[:1], (0,), (FINE,), (ORACLE, SMA))
-    paths = {**_benchmark_files(benchmark_dir, wanted), **_new_files(folder, runs)}
+    paths = {**benchmark_files(benchmark_dir, wanted), **new_files(folder, runs)}
     tables, skill, shape, prices = {}, {}, {}, {}
     for key, path in paths.items():
         files = run_files(path.parent, path.stem)

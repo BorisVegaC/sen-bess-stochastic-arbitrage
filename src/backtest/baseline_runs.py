@@ -16,19 +16,25 @@ import hashlib
 import time
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
-from typing import Any, Dict, Final, Literal, Optional, Tuple
+from typing import Any, Dict, Final, Literal, Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
 
 from backtest.metrics import daily_table, summarize
-from backtest.policies import DEFAULT_QUANTILES, ForecastMilpPolicy, QuantileRulePolicy, ReactiveLagPolicy
+from backtest.policies import (
+    DEFAULT_QUANTILES,
+    ForecastMilpPolicy,
+    QuantileRulePolicy,
+    ReactiveLagPolicy,
+    ScenarioMilpPolicy,
+)
 from backtest.settlement import RECONCILIATION_TOL_USD, ReconciliationError, Settlement, hold_hourly_dispatch, settle
 from backtest.walk_forward import DispatchPolicy, evaluation_slice, run_walk_forward
 from data.schema import CMG_COLUMN, Freq
 from forecasting.baselines import SLOT_FORECASTERS, PerfectForesight
-from forecasting.interface import PriceForecaster
-from optimization.day_ahead import DayAheadPlanner
+from forecasting.interface import PriceForecaster, ScenarioForecaster
+from optimization.day_ahead import DayAheadPlanner, RiskAversion
 from optimization.degradation import DegradationConfig, nmc_xu2018
 from physics.battery import BatteryBESS
 
@@ -94,6 +100,10 @@ class RunSpec:
         """Desgaste que ve el optimizador y con que se liquida (``xu_kirschen_pwl``)."""
         return nmc_xu2018(replacement_cost_usd_per_mwh=self.replacement_cost_usd_per_mwh)
 
+    def risk(self) -> RiskAversion:
+        """Aversión al riesgo del despacho; neutral salvo en las corridas con escenarios."""
+        return RiskAversion()
+
     def shared_identity(self) -> Dict[str, Any]:
         """Lo que dos corridas deben tener en común para poder compararse."""
         battery = {name: value for name, value in vars(BatteryBESS()).items() if not name.startswith("_")}
@@ -154,7 +164,10 @@ def build_policy(
         return QuantileRulePolicy(SLOT_FORECASTERS["dow_4w"], battery, spec.quantiles)
     if forecaster is None:
         forecaster = PerfectForesight(prices) if spec.model == ORACLE else SLOT_FORECASTERS[spec.model]
-    return ForecastMilpPolicy(forecaster, DayAheadPlanner(battery, degradation))
+    planner = DayAheadPlanner(battery, degradation, risk=spec.risk())
+    if spec.risk().weight > 0.0:
+        return ScenarioMilpPolicy(cast(ScenarioForecaster, forecaster), planner)
+    return ForecastMilpPolicy(forecaster, planner)
 
 
 def dispatch_baseline(

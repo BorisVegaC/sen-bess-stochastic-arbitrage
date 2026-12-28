@@ -242,16 +242,15 @@ class LearnedForecaster:
         self._penalties.refresh(self._as_of(history_df, refit_day(day, max(every, PENALTY_DAYS))))
         dates = local_dates(target_timestamps)
         slots = slot_positions(target_timestamps, published.prices.filled.shape[1])
-        out = np.empty(len(target_timestamps))
-        for target in np.unique(dates):
+        parts = []
+        for target in np.unique(dates):  # los días vienen en orden y cada uno es contiguo
             position = published.prices.position(target.item())
             gap = position - (len(published.prices.filled) - 1)
             if gap not in self._models.by_gap:
                 self._models.by_gap[gap] = self._fit(gap)
-            rows = dates == target
             smearing = self._config.transform == "asinh+duan"
-            out[rows] = self._models.by_gap[gap].predict(published, position, gap, smearing)[slots[rows]]
-        return out
+            parts.append(self._models.by_gap[gap].predict(published, position, gap, smearing)[slots[dates == target]])
+        return np.concatenate(parts)
 
     def _published(self, history_df: pd.DataFrame, day: dt.date) -> Published:
         last = day - self._gap * ONE_DAY
@@ -283,7 +282,7 @@ class LearnedForecaster:
             self._penalties.by_gap[gap] = choose_penalties(common, own, sample.target, config.penalty)
         return np.asarray(self._penalties.by_gap[gap])
 
-    def _fit(self, gap: int) -> _Model:
+    def _fit(self, gap: int) -> Any:
         config, sample = self._config, self._sample(self._models.published, gap)
         fitted: _Fitted = (
             _FittedLear(config, sample, gap, self._penalties_for(config, gap)) if isinstance(config, LearConfig)

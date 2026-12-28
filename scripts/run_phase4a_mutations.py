@@ -1,4 +1,4 @@
-"""Prueba por mutaciones de las Fases 4A y 4B.1: inyecta fallas deliberadas y exige que la suite las detecte.
+"""Prueba por mutaciones de las Fases 4A, 4B.1 y 4B.2: inyecta fallas deliberadas y exige que la suite las detecte.
 
 Uso, desde la raíz del repo::
 
@@ -53,6 +53,16 @@ MILP: Final[str] = "src/optimization/oracle_milp.py"
 PIPELINE_CLI: Final[str] = "scripts/run_phase4b1.py"
 REPORT: Final[str] = "scripts/analyze_phase4b1.py"
 REGIME: Final[str] = "scripts/analyze_phase4b1_regime.py"
+BACKENDS: Final[str] = "src/optimization/backends.py"
+QUANTILES: Final[str] = "src/forecasting/quantiles.py"
+GENERATORS: Final[str] = "src/forecasting/scenarios.py"
+SCORES: Final[str] = "src/backtest/probabilistic.py"
+RISK: Final[str] = "src/backtest/risk.py"
+SCENARIOS: Final[str] = "src/backtest/scenario_store.py"
+RULES: Final[str] = "src/backtest/scenario_selection.py"
+CHECKS: Final[str] = "src/backtest/scenario_diagnostics.py"
+STOCHASTIC_CLI: Final[str] = "scripts/run_phase4b2.py"
+STOCHASTIC_REPORT: Final[str] = "scripts/analyze_phase4b2.py"
 
 FORECASTING: Final[str] = "tests/test_forecasting.py"
 WALK_FORWARD: Final[str] = "tests/test_walk_forward.py"
@@ -62,8 +72,12 @@ STATISTICS: Final[str] = "tests/test_phase4a_diagnostics.py"
 LEARNING: Final[str] = "tests/test_phase4b1_forecasting.py"
 EVALUATION: Final[str] = "tests/test_phase4b1_evaluation.py"
 PIPELINE: Final[str] = "tests/test_phase4b1_cli.py"
+SCENARIO_TESTS: Final[str] = "tests/test_phase4b2_scenarios.py"
+STOCHASTIC: Final[str] = "tests/test_phase4b2_stochastic.py"
+STOCHASTIC_PIPELINE: Final[str] = "tests/test_phase4b2_cli.py"
 SUITE: Final[Tuple[str, ...]] = (
-    FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS, LEARNING, EVALUATION, PIPELINE
+    FORECASTING, WALK_FORWARD, SETTLING, COMMAND_LINE, STATISTICS, LEARNING, EVALUATION, PIPELINE, SCENARIO_TESTS,
+    STOCHASTIC, STOCHASTIC_PIPELINE,
 )
 
 
@@ -134,12 +148,12 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
     _m("SoC reiniciado cada día", WALK_FORWARD,
        (ENGINE, "        decision = policy.decide(", "        simulator.reset()\n        decision = policy.decide(")),
     _m("reparto por tramos no heredado", WALK_FORWARD,
-       (POLICIES, "state.net_power_mw, state.memory", "state.net_power_mw, None")),
+       (POLICIES, "state.net_power_mw, state.memory\n", "state.net_power_mw, None\n")),
     _m("horizonte de 24 h en vez de 48 h", WALK_FORWARD, (ENGINE, "for ahead in (0, 1, 2)", "for ahead in (0, 1, 1)")),
     _m("SoC terminal libre", WALK_FORWARD,
        (PLANNER, 'OracleOptions(terminal_mode="fixed"', 'OracleOptions(terminal_mode="value_fn"')),
     _m("R_rep no llega al optimizador", COMMAND_LINE,
-       (RUNS, "DayAheadPlanner(battery, degradation)", "DayAheadPlanner(battery, nmc_xu2018())")),
+       (RUNS, "DayAheadPlanner(battery, degradation,", "DayAheadPlanner(battery, nmc_xu2018(),")),
     # --- Estrategias por cuantiles
     _m("Q25 y Q75 invertidos", WALK_FORWARD,
        (POLICIES, "cheap, dear = signal <= thresholds[0]", "dear, cheap = signal <= thresholds[0]")),
@@ -297,6 +311,109 @@ MUTANTS: Final[Tuple[Mutant, ...]] = (
     _m("baselines recortados a otros días", PIPELINE,
        (REPORT, 'pd.read_parquet(files.daily).set_index("date"), *HOLDOUT)',
         'pd.read_parquet(files.daily).set_index("date").shift(1, fill_value=0.0), *HOLDOUT)')),
+    # --- Escenarios (4B.2)
+    _m("4B.2: con 24 h los escenarios ven d-1", SCENARIO_TESTS,
+       (SCENARIOS, "local_day_start_utc(day), info_lag_hours)", "local_day_start_utc(day), 0)"),
+       (SCENARIOS, "day - publication_gap(info_lag_hours) * ONE_DAY", "day - ONE_DAY")),
+    _m("4B.2: los escenarios ven el día que se decide", SCENARIO_TESTS,
+       (SCENARIOS, "local_day_start_utc(day), info_lag_hours)", "local_day_start_utc(day + ONE_DAY), 0)"),
+       (SCENARIOS, "day - publication_gap(info_lag_hours) * ONE_DAY", "day")),
+    _m("4B.2: el error de d+1 se compara con el precio de d", SCENARIO_TESTS,
+       (GENERATORS, "prices.position(issued.first_day) + issued.horizon + rows",
+        "prices.position(issued.first_day) + rows")),
+    _m("4B.2: un día incompleto dona su error", SCENARIO_TESTS,
+       (GENERATORS, "return rows[known], actual[known]", "return rows, np.nan_to_num(actual)")),
+    _m("4B.2: el estrato no filtra", SCENARIO_TESTS,
+       (GENERATORS, "np.searchsorted(cuts, donors) == np.searchsorted(cuts, measure(today))",
+        "donors >= donors.min()")),
+    _m("4B.2: volatilidad medida como nivel", SCENARIO_TESTS,
+       (GENERATORS, 'np.nanmean if stratum == "nivel" else np.nanstd', "np.nanmean")),
+    _m("4B.2: feriados tratados como laborables", SCENARIO_TESTS,
+       (GENERATORS, "same = is_non_working(days) == is_non_working([day])[0]",
+        "same = np.array([d.weekday() >= 5 for d in days]) == (day.weekday() >= 5)")),
+    _m("4B.2: elegir donantes mueve la esperanza", SCENARIO_TESTS,
+       (GENERATORS, "(errors.mean(axis=0) - chosen.mean(axis=0))", "0.0")),
+    _m("4B.2: cada hora toma el error de otro día", SCENARIO_TESTS,
+       (GENERATORS, "chosen = errors[np.resize(order, size)]",
+        "chosen = np.column_stack([np.roll(errors[np.resize(order, size), h], h) for h in range(HOURS)])")),
+    _m("4B.2: el sorteo no depende de la fecha", SCENARIO_TESTS,
+       (GENERATORS, "[config.seed, day.toordinal(), stream]", "[config.seed, stream]")),
+    _m("4B.2: escenarios con precio negativo", SCENARIO_TESTS,
+       (GENERATORS, "chosen.mean(axis=0)), 0.0))", "chosen.mean(axis=0)), -1e9))")),
+    _m("4B.2: la media de d+1 ignora los errores", SCENARIO_TESTS,
+       (GENERATORS, "today, day, whole, max(rows.size, 1)).mean(axis=0))",
+        "today, day, whole, max(rows.size, 1)).mean(axis=0) * 0.0 + np.nan_to_num(today))")),
+    _m("4B.2: cuantiles cruzados", SCENARIO_TESTS,
+       (QUANTILES, "return np.sort(quantiles, axis=-1)", "return np.array(quantiles)")),
+    _m("4B.2: todos los modelos ajustan la mediana", SCENARIO_TESTS, (QUANTILES, "alpha=level)", "alpha=0.5)")),
+    _m("4B.2: corrección conformal con signo invertido", SCENARIO_TESTS,
+       (GENERATORS, "out[hours] += shift", "out[hours] -= shift")),
+    _m("4B.2: conformal con los días más antiguos", SCENARIO_TESTS,
+       (GENERATORS, "rows[-config.conformal_days :], actual[-config.conformal_days :]",
+        "rows[: config.conformal_days], actual[: config.conformal_days]")),
+    _m("4B.2: una sola corrección para todo el día", SCENARIO_TESTS,
+       (GENERATORS, "np.arange(HOURS) // hours", "np.arange(HOURS) // HOURS")),
+    _m("4B.2: sin cola sobre el último cuantil", SCENARIO_TESTS,
+       (GENERATORS, "+ excess * np.log((1.0 - last) / (1.0 - probability[tail]))[:, None]",
+        "+ 0.0 * np.log((1.0 - last) / (1.0 - probability[tail]))[:, None]")),
+    _m("4B.2: Schaake pierde el orden de los días", SCENARIO_TESTS,
+       (GENERATORS, "out[shuffled] = np.take_along_axis", "out[:] = np.take_along_axis")),
+    _m("4B.2: la mezcla es un solo generador", SCENARIO_TESTS,
+       (GENERATORS, '"mezcla": config.size // 2}', '"mezcla": config.size}')),
+    _m("4B.2: el motor recibe los escenarios de ayer", SCENARIO_TESTS,
+       (SCENARIOS, "self._paths[(day - self._first_day).days]", "self._paths[(day - self._first_day).days - 1]")),
+    _m("4B.2: huella que no mira las trayectorias", SCENARIO_TESTS,
+       (SCENARIOS, "for values in (book.paths, book.next_mean):", "for values in (book.next_mean,):")),
+    # --- Puntajes, riesgo y reglas (4B.2)
+    _m("4B.2: CRPS sin premiar la dispersión", SCENARIO_TESTS, (SCORES, ".mean(axis=1) - spread)", ".mean(axis=1))")),
+    _m("4B.2: pinball con el nivel invertido", SCENARIO_TESTS,
+       (SCORES, "np.where(gap >= 0.0,", "np.where(gap < 0.0,")),
+    _m("4B.2: PIT sin repartir los empates", SCENARIO_TESTS, (SCORES, "draw * (ties + 1.0)", "0.0 * draw * ties")),
+    _m("4B.2: CVaR de los mejores días", SCENARIO_TESTS,
+       (RISK, "-top_sum(-np.asarray(values, dtype=np.float64), [limit], counts)[:, 0] / limit",
+        "top_sum(np.asarray(values, dtype=np.float64), [limit], counts)[:, 0] / limit")),
+    _m("4B.2: P5 medido desde arriba", SCENARIO_TESTS,
+       (RISK, "drawn >= level * drawn[:, -1:] - 1e-9", "drawn >= (1.0 - level) * drawn[:, -1:] - 1e-9")),
+    _m("4B.2: gana el menor CRPS aunque sea ruido", SCENARIO_TESTS,
+       (RULES, "test is None or test.mean <= 0.0 or test.p_value >= REJECTION_LEVEL", "option == best")),
+    _m("4B.2: el codo solo mira el riesgo", SCENARIO_TESTS, (RULES, " + (net - net[-1]) / cost", "")),
+    _m("4B.2: la selección recibe el holdout", STOCHASTIC_PIPELINE,
+       (STOCHASTIC_CLI, "markets, cells = load_markets(args, VALIDATION[1])",
+        "markets, cells = load_markets(args, HOLDOUT[1])")),
+    # --- Despacho con CVaR (4B.2)
+    _m("4B.2: desvíos con signo de pérdida", STOCHASTIC,
+       (PLANNER, "= scenarios - scenarios.mean(axis=0)", "= scenarios.mean(axis=0) - scenarios")),
+    _m("4B.2: la cola es el nivel", STOCHASTIC, (PLANNER, "tail=1.0 - self._risk.level", "tail=self._risk.level")),
+    _m("4B.2: escenarios que no promedian el precio", STOCHASTIC,
+       (PLANNER, ".max() > MEAN_TOL_USD_MWH", ".max() > np.inf")),
+    _m("4B.2: el CVaR suma en vez de promediar", STOCHASTIC,
+       (BACKENDS, "p.risk_weight / (p.tail * S)", "p.risk_weight / p.tail")),
+    _m("4B.2: riesgo sin duración del intervalo", STOCHASTIC,
+       (BACKENDS, "gain = sp.csr_matrix(dt * p.price_deviation)",
+        "gain = sp.csr_matrix(2.0 * dt * p.price_deviation)")),
+    _m("4B.2: con escenarios no se hereda el reparto por tramos", STOCHASTIC,
+       (POLICIES, "state.net_power_mw, state.memory, paths", "state.net_power_mw, None, paths")),
+    _m("4B.2: la aversión no llega al optimizador", STOCHASTIC,
+       (RUNS, "DayAheadPlanner(battery, degradation, risk=spec.risk())", "DayAheadPlanner(battery, degradation)")),
+    _m("4B.2: la identidad no guarda la aversión", STOCHASTIC,
+       (SCENARIOS, "return {**super().identity(resolution), **risk}", "return {**super().identity(resolution)}")),
+    # --- Informe (4B.2)
+    _m("4B.2: diferencias con signo invertido", STOCHASTIC_PIPELINE,
+       (STOCHASTIC_REPORT, "value - other, replicas - others", "other - value, others - replicas")),
+    _m("4B.2: el CVaR 90 informado es el 95", STOCHASTIC_PIPELINE,
+       (STOCHASTIC_REPORT, "tail_mean(per_mw, 0.10, drawn)", "tail_mean(per_mw, 0.05, drawn)")),
+    _m("4B.2: ablación liquidada al desgaste creído", SCENARIO_TESTS,
+       (CHECKS, "settle(market, dispatch, battery, spec.degradation())",
+        "settle(market, dispatch, battery, believed.degradation())")),
+    _m("4B.2: pendiente de lo previsto sobre lo real", STOCHASTIC_PIPELINE,
+       (STOCHASTIC_REPORT, "np.nansum(ahead * seen, axis=1), np.nansum(ahead**2, axis=1)",
+        "np.nansum(ahead * seen, axis=1), np.nansum(seen**2, axis=1)")),
+    _m("4B.2: nivel y forma intercambiados", SCENARIO_TESTS,
+       (CHECKS, "shape[FORECAST] - _day_mean(shape) + _day_mean(level)",
+        "shape[FORECAST] - _day_mean(level) + _day_mean(shape)")),
+    _m("4B.2: diferenciales escalados que mueven la media", SCENARIO_TESTS,
+       (CHECKS, "np.maximum(mean + factor * (table[FORECAST] - mean), 0.0)",
+        "np.maximum(factor * table[FORECAST], 0.0)")),
 )
 
 

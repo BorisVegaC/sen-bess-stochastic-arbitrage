@@ -7,6 +7,7 @@ El motor de ``backtest`` solo conoce este contrato, de modo que un modelo nuevo
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Protocol
 
 import numpy as np
@@ -41,6 +42,17 @@ class PriceForecaster(Protocol):
             target_timestamps: Inicio de cada intervalo a pronosticar (UTC, continuo).
             history_df: Serie canónica truncada a lo visible en ``decision_ts``.
         """
+        ...
+
+
+class ScenarioForecaster(PriceForecaster, Protocol):
+    """Pronosticador que además entrega trayectorias equiprobables del día que se ejecuta.
+
+    En esos intervalos, ``predict`` debe devolver la media de los escenarios.
+    """
+
+    def scenarios(self, day: dt.date, executed: pd.DatetimeIndex) -> np.ndarray:
+        """CMg [USD/MWh] de cada escenario en los intervalos ``executed`` de ``day``, ``(S, intervalos)``."""
         ...
 
 

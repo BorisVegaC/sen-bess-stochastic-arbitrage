@@ -28,8 +28,9 @@ sen-bess-stochastic-arbitrage/
 │   └── backtest/       # motor walk-forward causal, liquidación, métricas, corridas guardadas e inferencia
 ├── scripts/            # línea de comandos: fetch_sample, download_history, run_oracle_benchmark,
 │                       #   run_phase4a_baselines, run_phase4a_mutations, analyze_phase4a_diagnostics
-│                       #   (dibuja con phase4a_figures) y run_phase4b1 (usa analyze_phase4b1,
-│                       #   analyze_phase4b1_regime y phase4b1_figures)
+│                       #   (dibuja con phase4a_figures), run_phase4b1 (usa analyze_phase4b1,
+│                       #   analyze_phase4b1_regime y phase4b1_figures) y run_phase4b2 (usa
+│                       #   analyze_phase4b2 y phase4b2_figures)
 └── tests/              # suite pytest
 ```
 
@@ -67,7 +68,7 @@ src/backtest
 |---|---|---|
 | `data` | archivos CEN en `data/raw/` | `DataFrame` horario `cmg_usd_mwh` en parquet |
 | `physics` | acción `(charge_mw, discharge_mw, dt_h)` | `StepResult` + estado de SoC |
-| `forecasting` | instante de decisión, horizonte e historia ya truncada | un CMg por intervalo (4A); escenarios + probabilidades (4B) |
+| `forecasting` | instante de decisión, horizonte e historia ya truncada | un CMg por intervalo (4A, 4B.1); 100 trayectorias equiprobables del día (4B.2) |
 | `optimization` | pronóstico (o CMg real en el oráculo), estado de `BatteryBESS` | plan de potencias; solo se ejecuta el tramo hasta la próxima decisión |
 | `backtest` | serie procesada, estrategia, batería | despacho, ledger por intervalo y por día, métricas (neto, ciclos, % del oráculo, drawdown) |
 
@@ -245,6 +246,58 @@ run_phase4b1 informe      contra results/phase4a/ recortado a los mismos 517 dí
 * `scikit-learn` y `lightgbm` son la dependencia opcional `ml`. Los feriados son una lista fija verificada
   (`forecasting.holidays_cl`) que hay que extender para pronosticar después de 2026.
 
+## Escenarios y despacho con CVaR (Fase 4B.2)
+
+```
+results/phase4b1: pronósticos rolling del ensemble desde el 2025-01-15, y sus despachos como referencia
+  │
+  ▼
+run_phase4b2 seleccion    precios < 2025-07-15 ── CRPS (generador) ── frontera neto-CVaR (aversión al riesgo)
+  │                       └─> escenarios_congelados.json (su huella viaja a todo lo que sigue)
+  ▼
+run_phase4b2 escenarios   cuantiles rolling ──> 100 trayectorias de 24 h por día y generador, y su media
+  ▼
+run_phase4b2 despacho     StoredScenarios ──> el mismo motor, rainflow único y formato de la Fase 4A
+  ▼
+run_phase4b2 ablacion     determinístico con el pronóstico o el desgaste deformados; es un diagnóstico, no elige nada
+  ▼
+run_phase4b2 informe      contra las fases 4A y 4B.1, en los mismos 517 días
+```
+
+* **Un solo plan.** El despacho es *here-and-now*: `u` se fija para todo el día y no hay recurso. Por eso el desgaste
+  `C(u)` es el mismo en todos los escenarios y sale del CVaR:
+
+  `(1-λ) E[π_s - C] + λ CVaR[π_s - C]  =  π̄(u) - C(u) + λ CVaR[δ_s(u)]`
+
+  donde `π̄` usa el precio medio y `δ_s` es el ingreso del desvío del escenario `s`. Con `λ = 0` el problema **es** el
+  determinístico de la Fase 4B.1 con el precio medio de los escenarios, y corre por ese mismo camino.
+* **Convención del CVaR.** Es el de la utilidad, no el de la pérdida: la media del peor 10 % (`α = 0,90`) de los
+  escenarios al optimizar, y de los días realizados al evaluar. Más alto es mejor.
+* **Horizonte.** Igual que en 4B.1: 48 h, se ejecuta `d` y se termina en el SoC inicial. El riesgo se mide solo sobre
+  `d`; `d+1` se vuelve a decidir al día siguiente, así que entra con su precio medio, el mismo para todos los generadores.
+* **`resid_boot`:** pronóstico del ensemble más el vector de 24 errores de un día pasado, sin repetir donantes. La
+  muestra se recentra en el error medio de todos ellos.
+* **`lgbm_q_schaake`:** nueve cuantiles de LightGBM con las variables de 4B.1, recalibrados cada semana y ordenados para
+  que no se crucen. La corrección conformal suma a cada cuantil el cuantil `τ` de los errores (precio menos cuantil)
+  de los días ya publicados. Sobre el cuantil 95 hay una cola exponencial con el exceso medio observado. El Schaake
+  shuffle ordena los valores de cada hora con los rangos de los últimos 100 días completos (`M = S = 100`).
+* **`mezcla`:** 50 trayectorias de cada uno.
+* **Sin precios negativos.** En toda la historia el CMg mínimo es 0 (26,4 % de las horas en P.MONTT y 39,5 % en CRUCERO):
+  por eso los escenarios se truncan en 0. Truncar sube un poco la media, y eso es parte de lo que mide `VSS_mean`.
+* **Regla de selección** (`backtest.scenario_selection`): los escenarios se puntúan del 2025-03-16 al 2025-07-14, tras 60
+  días de errores. Gana la opción más simple cuyo CRPS no es significativamente peor que el de la mejor (HAC 14, 5 %);
+  el generador es uno solo para las cuatro celdas. La aversión de referencia es el codo de la frontera entre neto y CVaR
+  de esos días, por celda y con `R_rep` de 100k.
+* **Qué separa el informe.** `VSS_mean`: neto con `λ = 0` menos el del ensemble, o sea lo que aporta la media calibrada.
+  `VSS_cvar(λ)`: lo que cambia al agregar aversión. `EVPI`: neto del techo menos el de `λ = 0`.
+* **Ingreso del plan.** Un CVaR no depende de cada hora por separado sino de cómo se mueven juntas. El informe contrasta
+  también el ingreso previsto con el realizado sobre el plan del ensemble, que no se eligió mirando los escenarios.
+* **Límite de la regla de selección.** El CRPS puntúa cada hora por separado: no ve si los diferenciales entre horas, que
+  son lo que paga el arbitraje, quedan aplanados. El informe los mide aparte (`p7_diferenciales`: pendiente del desvío real
+  sobre el previsto), y la ablación reemplaza por separado el nivel y la forma del ensemble por los de los escenarios. En
+  P.MONTT el generador de mejor CRPS del holdout rinde menos que `resid_boot`; conviene que la Fase 4B.3 elija
+  escenarios por el puntaje del ingreso de un plan.
+
 ## Garantía anti look-ahead
 
 * **Hora de operación ≠ hora de publicación.** `CausalPriceView` filtra por hora de
@@ -261,7 +314,8 @@ run_phase4b1 informe      contra results/phase4a/ recortado a los mismos 517 dí
 * `tests/test_walk_forward.py` perturba todos los precios no publicados (×100 + 500), también en los
   5 días con cambio de hora, y exige que pronóstico y despacho no cambien.
   `tests/test_phase4b1_forecasting.py` hace lo mismo con LEAR y LightGBM, bit a bit, e incluso entregándoles la
-  serie completa sin truncar.
+  serie completa sin truncar, y `tests/test_phase4b2_scenarios.py` con los cuantiles, la corrección conformal y los
+  tres generadores de escenarios.
   `scripts/run_phase4a_mutations.py` inyecta fallas deliberadas (fugas, drift, contabilidad) y exige
   que la suite las detecte todas.
 
@@ -277,5 +331,5 @@ run_phase4b1 informe      contra results/phase4a/ recortado a los mismos 517 dí
 | 4A | `forecasting` (persistencias y medias por slot), `backtest` (motor, liquidación, métricas), `optimization/day_ahead.py`, `scripts/run_phase4a_baselines.py`; incluye los baselines de percentiles | **Completada** |
 | 4A.5 | `backtest/inference.py`, `backtest/diagnostics.py`, `scripts/analyze_phase4a_diagnostics.py` | **Completada** |
 | 4B.1 | `forecasting` (`features`, `transforms`, `lear`, `boosting`, `learned`, `holidays_cl`), `backtest` (`forecast_store`, `model_selection`), `scripts/run_phase4b1.py` | **Completada** |
-| 4B.2 | Escenarios y despacho estocástico con CVaR | Pendiente |
+| 4B.2 | `forecasting` (`quantiles`, `scenarios`), `optimization` (CVaR en `dispatch_problem`, `backends` y `day_ahead`), `backtest` (`scenario_store`, `scenario_selection`, `scenario_diagnostics`, `probabilistic`, `risk`), `scripts/run_phase4b2.py` | **Completada** |
 | 4B.3 | MPC intradiario | Pendiente |

@@ -13,6 +13,16 @@ Al sumar en ``j`` se obtiene exactamente la dinámica de ``BatteryBESS``:
 ``e_{t+1} = alpha * e_t + eta_c * pc_t * dt - (pd_t / eta_d + aux) * dt``, con
 ``alpha = 1 - self_discharge_per_h * dt``. Autodescarga y auxiliares extraen
 energía de los tramos y por tanto generan desgaste, igual que en rainflow.
+
+Riesgo (opcional)
+-----------------
+Con escenarios de precio ``p_s`` el plan ``u`` sigue siendo uno solo, igual que su desgaste ``C(u)``. El ingreso
+de cada escenario es ``pi_s(u) = pi(u) + delta_s(u)``, donde ``pi`` usa el precio medio y ``delta_s`` el desvío.
+Se maximiza ``(1 - L) E[pi_s - C] + L CVaR[pi_s - C]``. Como ``C(u)`` no depende del escenario, sale del CVaR, y
+el objetivo queda ``pi(u) - C(u) + L CVaR[delta_s(u)]``: el determinístico con el precio medio más un término que
+es cero con ``L = 0``. Con ``CVaR`` = media de la peor fracción ``q`` de los escenarios (Rockafellar y Uryasev):
+
+``CVaR[x] = max_v  v - sum_s z_s / (q S)``,  ``z_s >= v - x_s``,  ``z_s >= 0``.
 """
 
 from __future__ import annotations
@@ -60,6 +70,10 @@ class DispatchProblem:
         terminal_value: Valor de la energía final [USD/MWh] (solo ``value_fn``).
         ramp_mw_per_h: Límite de rampa de la potencia neta; ``None`` = sin límite.
         initial_net_mw: Potencia neta previa al primer paso [MW].
+        price_deviation: Desvío de cada escenario respecto de ``price``, ``(S, T)``; ``None`` = sin riesgo. Un paso
+            con desvío cero en todos entra por su precio medio.
+        risk_weight: ``L``, peso del CVaR en ``[0, 1]``.
+        tail: ``q``, fracción de los peores escenarios que promedia el CVaR (0.10 para el CVaR de 90 %).
     """
 
     price: np.ndarray
@@ -84,6 +98,14 @@ class DispatchProblem:
     terminal_value: float
     ramp_mw_per_h: Optional[float]
     initial_net_mw: float
+    price_deviation: Optional[np.ndarray] = None
+    risk_weight: float = 0.0
+    tail: float = 0.10
+
+    @property
+    def n_scenarios(self) -> int:
+        """Escenarios que entran en el modelo: ninguno si el riesgo no pesa."""
+        return 0 if self.price_deviation is None or self.risk_weight == 0.0 else len(self.price_deviation)
 
     @property
     def n_steps(self) -> int:

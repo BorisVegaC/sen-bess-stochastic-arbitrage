@@ -57,8 +57,9 @@ def solve_highspy(
     bin_steps = np.flatnonzero(p.binary)
     nb = bin_steps.size
 
-    # Bloques de columnas: pc | pd | u | c | d | s
-    sizes = (T, T, nb, n, n, n + J)
+    # Bloques de columnas: pc | pd | u | c | d | s | v | z   (los dos últimos, solo con riesgo)
+    S = p.n_scenarios
+    sizes = (T, T, nb, n, n, n + J, min(S, 1), S)
     offsets = np.concatenate(([0], np.cumsum(sizes)))
     n_cols = int(offsets[-1])
     eye_t, eye_n = sp.identity(T, format="csr"), sp.identity(n, format="csr")
@@ -110,6 +111,10 @@ def solve_highspy(
     elif p.terminal_mode == "cyclic":
         closing = sp.diags([1.0, -1.0], [T * J, 0], shape=(J, n + J), format="csr")
         add({5: closing}, np.zeros(J), np.zeros(J))
+    if S:
+        gain = sp.csr_matrix(dt * p.price_deviation)
+        add({0: -gain, 1: gain, 6: sp.csr_matrix(-np.ones((S, 1))), 7: sp.identity(S, format="csr")},
+            np.zeros(S), np.full(S, np.inf))
     matrix = sp.vstack(rows, format="csc")
 
     cost = np.zeros(n_cols)
@@ -118,12 +123,15 @@ def solve_highspy(
     cost[offsets[3] : offsets[4]] = np.tile(p.charge_cost, T)
     cost[offsets[4] : offsets[5]] = np.tile(p.discharge_cost, T)
     if p.terminal_mode == "value_fn":
-        cost[n_cols - J :] = -p.terminal_value
+        cost[offsets[6] - J : offsets[6]] = -p.terminal_value
     col_lower, col_upper = np.zeros(n_cols), np.full(n_cols, np.inf)
+    if S:
+        cost[offsets[6]], cost[offsets[7] :] = -p.risk_weight, p.risk_weight / (p.tail * S)
+        col_lower[offsets[6]] = -np.inf
     col_upper[offsets[0] : offsets[1]] = p.charge_ub
     col_upper[offsets[1] : offsets[2]] = p.discharge_ub
     col_upper[offsets[2] : offsets[3]] = 1.0
-    col_upper[offsets[5] :] = np.tile(p.segment_caps, T + 1)
+    col_upper[offsets[5] : offsets[6]] = np.tile(p.segment_caps, T + 1)
     if p.initial_segments is not None:
         col_lower[offsets[5] : offsets[5] + J] = p.initial_segments
         col_upper[offsets[5] : offsets[5] + J] = p.initial_segments
@@ -161,7 +169,7 @@ def solve_highspy(
         discharge=x[offsets[1] : offsets[2]],
         cell_charge=x[offsets[3] : offsets[4]].reshape(T, J),
         cell_discharge=x[offsets[4] : offsets[5]].reshape(T, J),
-        segments=x[offsets[5] :].reshape(T + 1, J),
+        segments=x[offsets[5] : offsets[6]].reshape(T + 1, J),
         objective=float(info.objective_function_value),
         mip_gap=float(info.mip_gap) if nb else 0.0,
         build_time_s=built - started,
@@ -240,7 +248,15 @@ def build_pyomo_model(problem: DispatchProblem) -> Any:
         for t in m.T
     )
     final_value = p.terminal_value * stored(T) if p.terminal_mode == "value_fn" else 0.0
-    m.cost = pyo.Objective(expr=energy_cost + wear - final_value, sense=pyo.minimize)
+    risk = 0.0
+    if p.n_scenarios:
+        deviation = np.asarray(p.price_deviation)
+        m.K = pyo.RangeSet(0, p.n_scenarios - 1)
+        m.v, m.z = pyo.Var(), pyo.Var(m.K, domain=pyo.NonNegativeReals)
+        m.shortfall = pyo.Constraint(m.K, rule=lambda _, k: m.z[k] >= m.v - pyo.quicksum(
+            dt * float(deviation[k, t]) * (m.pd[t] - m.pc[t]) for t in m.T if deviation[k, t] != 0.0))
+        risk = p.risk_weight * (m.v - pyo.quicksum(m.z[k] for k in m.K) / (p.tail * p.n_scenarios))
+    m.cost = pyo.Objective(expr=energy_cost + wear - final_value - risk, sense=pyo.minimize)
     return m
 
 
